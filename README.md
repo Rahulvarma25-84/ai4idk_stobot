@@ -1,5 +1,19 @@
 # BuzzFlow — Automated Swing Trading System for Indian Markets
 
+> **v3 in progress.** BuzzFlow is being rebuilt into a personal money manager
+> (portfolio + SIPs, validated swing picks, IPO analysis). See
+> [docs/ROADMAP.md](docs/ROADMAP.md). The new, backtested swing engine lives in
+> `swing/`:
+>
+> ```bash
+> python -m swing.backtest --rebuild   # ~12 min: download, features, walk-forward, train
+> python -m swing.scanner              # today's picks with calibrated probabilities
+> python -m pytest tests -q
+> ```
+>
+> Results: [reports/swing_backtest.md](reports/swing_backtest.md). The v2 entry score
+> described below showed **no predictive power** in that backtest.
+
 A fully automated, zero-cost swing trading system for NSE stocks.
 Scans Nifty 50 / Bank Nifty / IT stocks every morning, monitors open positions
 during the day, and sends Telegram alerts — all running free on GitHub Actions.

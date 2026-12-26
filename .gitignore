@@ -1,8 +1,15 @@
 # Environment variables - NEVER commit these
 .env
 
-# Database
+# Database / personal financial data — never commit (repo is public)
 buzzflow.db
+*.db
+*.db-wal
+*.db-shm
+
+# Price cache and trained models (regenerable)
+data/cache/
+models/
 
 # Logs
 *.log
