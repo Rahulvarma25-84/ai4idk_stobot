@@ -30,7 +30,9 @@ function Clock() {
 }
 
 export default function App() {
-  const [tab, setTab] = useState("portfolio");
+  const fromHash = () => { const h = window.location.hash.slice(1); return TABS.some(t => t.id === h) ? h : "portfolio"; };
+  const [tab, setTab] = useState(fromHash);
+  useEffect(() => { const f = () => setTab(fromHash()); window.addEventListener("hashchange", f); return () => window.removeEventListener("hashchange", f); }, []);
   return (
     <ToastProvider>
       <div className="app">
@@ -42,7 +44,7 @@ export default function App() {
           </div>
           <nav className="topbar-nav">
             {TABS.map(t => (
-              <button key={t.id} className={`topbar-nav-btn ${tab===t.id?"active":""}`} onClick={() => setTab(t.id)}>
+              <button key={t.id} className={`topbar-nav-btn ${tab===t.id?"active":""}`} onClick={() => { window.location.hash = t.id; }}>
                 <span>{t.icon}</span> {t.label}
               </button>
             ))}

@@ -70,8 +70,12 @@ Still to do
 Done (`ipo/`, dashboard IPOs tab, `/ipo` in Telegram, 14:30 last-day alert)
 - NSE issue pages: terms, lot size, final consolidated subscription by category; NSE
   listing-day prices (unadjusted). Cached once per listed issue.
-- Mainboard model (quantile LightGBM, monotone in subscription) validated year by year
-  against the subscription rule of thumb; report in `reports/ipo_backtest.md`.
+- Mainboard model (quantile LightGBM, small trees, last 4 years of IPOs) validated
+  year by year against the subscription rule of thumb; report in `reports/ipo_backtest.md`.
+  Result (2024–2026, 312 IPOs): roughly level with the rule of thumb (error ±15.2 vs
+  ±15.5 pts, rank correlation 0.70 vs 0.69), so both are shown side by side and
+  disagreements are flagged. Ranges are stretched by a factor learned on each training
+  window's last year: 79% of listings fell inside the 80% range.
 - Per IPO: listing-gain range, chance of listing above issue, similar past IPOs,
   retail allotment odds, expected profit per application. SME: base rates only.
 - Every post-close estimate is stored and scored on listing day (live record).

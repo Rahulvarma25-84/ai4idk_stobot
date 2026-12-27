@@ -83,6 +83,14 @@ def test_buckets():
     assert list(M.bucket([0.5, 3, 12, 99.9, 150]).astype(str)) == ["under 3x", "3–10x", "10–30x", "30–100x", "over 100x"]
 
 
+def test_widen_keeps_median_and_scales_spread():
+    P = pd.DataFrame([[-0.1, 0.0, 0.1, 0.2, 0.3]], columns=["q10", "q25", "q50", "q75", "q90"])
+    W = M.widen(P, 1.5)
+    assert W["q50"].iloc[0] == pytest.approx(0.1)
+    assert W["q10"].iloc[0] == pytest.approx(-0.2) and W["q90"].iloc[0] == pytest.approx(0.4)
+    assert M.widen(P, 1.0) is P
+
+
 def test_heat_uses_only_earlier_listings():
     listed = pd.DataFrame({"listing_date": pd.to_datetime(["2026-01-01", "2026-02-01", "2026-03-01"]),
                            "gain_open": [0.1, 0.3, 0.9]})

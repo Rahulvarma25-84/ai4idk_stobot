@@ -177,7 +177,7 @@ class Analyzer:
                              "total": sub.get("total"), "issue_size_cr": a["issue_size_cr"], "issue_price": price,
                              "issue_kind": a["issue_kind"], "close_date": pd.Timestamp(date.today())}])
         X = M.features(row, self.main, self.idx)
-        P = M.predict_live(self.boosters, X).iloc[0]
+        P = M.predict_live(self.boosters, X, self.meta.get("interval_factor", 1.0)).iloc[0]
         est = {k: round(float(v), 4) for k, v in P.items()}
         est["p_up"] = round(M.p_up(P), 3)
         a["estimate"] = est
@@ -189,6 +189,12 @@ class Analyzer:
             if a.get("allotment_odds"):
                 a["expected_per_application"] = round(a["allotment_odds"] * a["lot_value"] * est["q50"])
         a["verdict"] = ("apply" if est["q50"] >= APPLY_MEDIAN else "marginal" if est["q50"] > 0 else "avoid")
+        # Backtest: the model and the subscription rule of thumb are about equally accurate, so say when they part ways
+        if bt and bt.get("median_gain_pct") is not None and bt.get("n", 0) >= 8:
+            rule_apply = bt["median_gain_pct"] >= APPLY_MEDIAN * 100
+            if rule_apply != (a["verdict"] == "apply"):
+                a["notes"].append(f"The model and the rule of thumb disagree here (past IPOs subscribed {bt['subscription']} "
+                                  f"listed a median {bt['median_gain_pct']:+.0f}%): treat this one as a closer call.")
         if a["status"] == "open":
             a["notes"].append("Bidding is still open: final subscription (especially QIB) usually rises on the last day, "
                               "so this estimate leans low.")
@@ -280,6 +286,10 @@ def format_ipo(a: dict, html_mode: bool = True) -> str:
             L.append(f"If allotted 1 lot: {_inr(ia['q50'])} (range {_inr(ia['q10'])} to {_inr(ia['q90'])}) · "
                      f"allotment odds {_odds(a.get('allotment_odds'))}"
                      + (f" · ≈{_inr(a['expected_per_application'])} per application" if a.get("expected_per_application") is not None else ""))
+        br = a.get("base_rate") or {}
+        if br.get("n"):
+            L.append(f"Rule of thumb: past IPOs subscribed {br['subscription']} listed a median {br['median_gain_pct']:+.0f}%, "
+                     f"{br['listed_above_issue_pct']:.0f}% above issue ({br['n']} IPOs)")
         if a.get("comparables"):
             L.append("Similar past IPOs: " + ", ".join(f"{c['symbol']} {c['year']} {c['total']:.0f}x → {c['gain_pct']:+.0f}%"
                                                       for c in a["comparables"][:4]))
@@ -311,10 +321,12 @@ def format_report(analyses: List[dict], meta: dict, html_mode: bool = True, scor
     for a in analyses:
         L += ["", format_ipo(a, html_mode)]
     if ev:
-        L += ["", f"<i>Model tested on {ev.get('ipos')} past mainboard IPOs: typical error ±{ev.get('model', {}).get('mae_pct')} pts; "
+        L += ["", f"<i>Model tested on {ev.get('ipos')} past mainboard IPOs: typical error ±{ev.get('model', {}).get('mae_pct')} pts "
+                  f"(rule of thumb ±{ev.get('subscription_rule', {}).get('mae_pct')}); "
                   f"the actual gain fell in the 'likely' range {ev.get('interval_80_coverage_pct')}% of the time. "
                   f"Not investment advice.</i>" if html_mode else
-              f"Model tested on {ev.get('ipos')} past mainboard IPOs: typical error ±{ev.get('model', {}).get('mae_pct')} pts."]
+              f"Model tested on {ev.get('ipos')} past mainboard IPOs: typical error ±{ev.get('model', {}).get('mae_pct')} pts "
+              f"(rule of thumb ±{ev.get('subscription_rule', {}).get('mae_pct')})."]
     return "\n".join(L)
 
 

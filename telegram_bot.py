@@ -45,6 +45,20 @@ if sys.platform == "win32":
 TOKEN   = os.getenv("TELEGRAM_TOKEN", "")
 CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", ""))
 
+
+class _RedactToken(logging.Filter):
+    """Network errors quote the request URL, which contains the bot token: keep it out of logs."""
+    def filter(self, record):
+        if TOKEN:
+            msg = record.getMessage()
+            if TOKEN in msg:
+                record.msg, record.args = msg.replace(TOKEN, "<token>"), None
+        return True
+
+
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_RedactToken())
+
 # Commands currently being processed (prevent duplicate runs)
 _running: set = set()
 _lock = threading.Lock()

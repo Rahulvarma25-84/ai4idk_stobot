@@ -50,7 +50,8 @@ class AlertEngine:
             logger.error(f"Telegram {resp.status_code}: {resp.text}")
             return False
         except Exception as e:
-            logger.error(f"Telegram send failed: {e}")
+            # network errors quote the request URL, which contains the bot token
+            logger.error(f"Telegram send failed: {str(e).replace(self.token, '<token>')}")
             return False
 
     def test(self) -> bool:

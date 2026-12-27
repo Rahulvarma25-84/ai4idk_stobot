@@ -647,6 +647,9 @@ def _ipo_refresh():
 
 @app.route("/api/ipo/refresh", methods=["POST"])
 def ipo_refresh():
+    from ipo.model import META
+    if not META.exists():
+        return jsonify({"error": "The IPO model isn't trained yet (python -m ipo.dataset, then python -m ipo.model)"}), 409
     with _ipo_lock:
         if _ipo_state["running"]:
             return jsonify({"error": "Already refreshing"}), 409

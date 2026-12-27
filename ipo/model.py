@@ -35,7 +35,6 @@ QUANTILES = [0.1, 0.25, 0.5, 0.75, 0.9]
 MIN_TRAIN = 40   # IPOs needed before a year can be tested
 FEATURES = ["l_qib", "l_nii", "l_retail", "l_total", "l_size", "l_price", "ofs_only", "fresh_only",
             "nifty_ret_20", "nifty_vs_50", "heat_gain", "heat_n"]
-MONOTONE = [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
 BUCKETS = [0, 3, 10, 30, 100, np.inf]
 BUCKET_LABELS = ["under 3x", "3–10x", "10–30x", "30–100x", "over 100x"]
 PARAMS = dict(objective="quantile", learning_rate=0.05, n_estimators=250, num_leaves=4, min_child_samples=12,
@@ -89,7 +88,8 @@ def features(df: pd.DataFrame, listed: pd.DataFrame, idx: pd.Series) -> pd.DataF
 
 
 def mainboard(df: pd.DataFrame) -> pd.DataFrame:
-    m = df[(df["segment"] == "MAIN") & df["gain_open"].notna() & df["total"].notna()
+    fpo = df["company"].fillna("").str.contains(r"\bFPO\b", case=False) | df["symbol"].str.endswith("FPO")
+    m = df[(df["segment"] == "MAIN") & df["gain_open"].notna() & (df["total"] > 0) & ~fpo
            & (df["issue_price"] > 0) & df["close_date"].notna()].copy()
     # NSE's listing-day "previous close" is the issue price: drop rows where they disagree (bad joins)
     ok = m["list_prev_close"].isna() | ((m["list_prev_close"] / m["issue_price"] - 1).abs() < 0.02)
@@ -105,16 +105,45 @@ def bucket(total) -> pd.Series:
 def fit(X: pd.DataFrame, y: pd.Series) -> dict:
     models = {}
     for q in QUANTILES:
-        m = lgb.LGBMRegressor(alpha=q, monotone_constraints=MONOTONE, random_state=7, **PARAMS)
+        m = lgb.LGBMRegressor(alpha=q, random_state=7, **PARAMS)  # LightGBM forbids monotone constraints here
         m.fit(X, y)
         models[q] = m
     return models
 
 
-def predict(models: dict, X: pd.DataFrame) -> pd.DataFrame:
+def predict(models: dict, X: pd.DataFrame, factor: float = 1.0) -> pd.DataFrame:
     P = np.column_stack([models[q].predict(X) for q in QUANTILES])
     P.sort(axis=1)  # no quantile crossing
-    return pd.DataFrame(P, columns=[f"q{int(q * 100)}" for q in QUANTILES], index=X.index)
+    return widen(pd.DataFrame(P, columns=[f"q{int(q * 100)}" for q in QUANTILES], index=X.index), factor)
+
+
+def widen(P: pd.DataFrame, factor: float) -> pd.DataFrame:
+    """Stretch the predicted quantiles around the median by `factor`."""
+    if factor == 1.0:
+        return P
+    mid = P["q50"].to_numpy()[:, None]
+    return pd.DataFrame(mid + (P.to_numpy() - mid) * factor, columns=P.columns, index=P.index)
+
+
+def interval_factor(m: pd.DataFrame, X: pd.DataFrame, tr: pd.Series) -> float:
+    """Quantile trees trained on a few hundred IPOs give ranges that are too narrow out of sample.
+    Hold out the last calendar year of the training window, train on the years before it, and find
+    how far the 10th-90th range must be stretched to contain 80% of that held-out year. Uses only
+    training data, so the walk-forward test stays honest."""
+    years = m.loc[tr, "listing_date"].dt.year
+    if years.empty:
+        return 1.0
+    inner = tr & (m["listing_date"].dt.year < years.max())
+    cal = tr & (m["listing_date"].dt.year == years.max())
+    if inner.sum() < MIN_TRAIN or cal.sum() < 20:
+        return 1.0
+    P = predict(fit(X[inner], m.loc[inner, "gain_open"]), X[cal])
+    y = m.loc[cal, "gain_open"]
+    for f in np.arange(1.0, 3.001, 0.05):
+        W = widen(P, f)
+        if ((y >= W["q10"]) & (y <= W["q90"])).mean() >= 0.80:
+            return round(float(f), 2)
+    return 3.0
 
 
 def p_up(row) -> float:
@@ -153,7 +182,8 @@ def walk_forward(m: pd.DataFrame, X: pd.DataFrame) -> pd.DataFrame:
         if tr.sum() < MIN_TRAIN or te.sum() == 0:
             continue
         models = fit(X[tr], m.loc[tr, "gain_open"])
-        P = predict(models, X[te])
+        factor = interval_factor(m, X, tr)
+        P = predict(models, X[te], factor)
         bt = bucket_table(m[tr])
         b = bucket(m.loc[te, "total"].values)
         out = m.loc[te, ["symbol", "company", "listing_date", "total", "gain_open", "gain_close"]].copy()
@@ -163,6 +193,7 @@ def walk_forward(m: pd.DataFrame, X: pd.DataFrame) -> pd.DataFrame:
         out["rule_p_up"] = bt["p_up"].reindex(b).values
         out["naive_median"] = m.loc[tr, "gain_open"].median()
         out["base_rate"] = (m.loc[tr, "gain_open"] > 0).mean()
+        out["interval_factor"] = factor
         rows.append(out)
     if not rows:
         raise ValueError(f"not enough IPO history to validate (need {MIN_TRAIN}+ IPOs before a test year); "
@@ -187,13 +218,14 @@ def evaluate(oos: pd.DataFrame) -> dict:
                      "rank_corr": round(_spearman(pred, y), 3) if name != "naive" else None,
                      "brier": round(float(((pp - up) ** 2).mean()), 4)}
     res["interval_80_coverage_pct"] = round(float(((y >= oos["q10"]) & (y <= oos["q90"])).mean() * 100), 1)
-    # Decision rule: apply only when the model's median expects a gain of at least 10%
-    pick = oos["q50"] >= 0.10
-    res["apply_if_median_ge_10pct"] = {
-        "share_of_ipos_pct": round(pick.mean() * 100, 1),
-        "listed_above_issue_pct": round(float((y[pick] > 0).mean() * 100), 1) if pick.any() else None,
-        "avg_gain_pct": round(float(y[pick].mean() * 100), 1) if pick.any() else None,
-        "skipped_avg_gain_pct": round(float(y[~pick].mean() * 100), 1) if (~pick).any() else None}
+    # Decision rule: apply only when the median estimate is a gain of at least 10%
+    def decision(pick):
+        return {"share_of_ipos_pct": round(pick.mean() * 100, 1),
+                "listed_above_issue_pct": round(float((y[pick] > 0).mean() * 100), 1) if pick.any() else None,
+                "avg_gain_pct": round(float(y[pick].mean() * 100), 1) if pick.any() else None,
+                "skipped_avg_gain_pct": round(float(y[~pick].mean() * 100), 1) if (~pick).any() else None}
+    res["apply_if_median_ge_10pct"] = decision(oos["q50"] >= 0.10)
+    res["rule_apply_if_median_ge_10pct"] = decision(oos["rule_median"].fillna(oos["naive_median"]) >= 0.10)
     # Calibration of P(listing above issue)
     bins = pd.cut(oos["p_up"], [0, 0.5, 0.7, 0.85, 0.95, 1.0])
     cal = oos.groupby(bins, observed=True).agg(n=("p_up", "size"), predicted=("p_up", "mean"),
@@ -244,6 +276,7 @@ def train_all():
     years = by_year(oos)
     live = window(m, pd.Timestamp.now().normalize() + pd.Timedelta(days=1))
     models = fit(X[live], m.loc[live, "gain_open"])
+    factor = interval_factor(m, X, live)
     m = m[live]
     MODEL_DIR.mkdir(exist_ok=True)
     for q, mdl in models.items():
@@ -252,6 +285,7 @@ def train_all():
     imp = pd.Series(models[0.5].booster_.feature_importance("gain"), index=FEATURES).sort_values(ascending=False)
     meta = {"trained_at": datetime.now().isoformat(timespec="seconds"), "features": FEATURES,
             "quantiles": QUANTILES, "train_ipos": int(len(m)), "history_years": HISTORY_YEARS,
+            "interval_factor": factor,
             "train_period": f"{m['listing_date'].min():%Y-%m-%d} to {m['listing_date'].max():%Y-%m-%d}",
             "oos": ev, "oos_by_year": years,
             "bucket_table": [{"subscription": str(i), "n": int(r.n), "median_gain_pct": _r(r["median"]),
@@ -286,11 +320,16 @@ def write_report(meta: dict) -> None:
     for k, label in names.items():
         r = ev[k]
         L.append(f"| {label} | {r['mae_pct']} pts | {r['rank_corr'] if r['rank_corr'] is not None else '—'} | {r['brier']} |")
-    a = ev["apply_if_median_ge_10pct"]
-    L += ["", f"80% prediction interval (10th–90th percentile) contained the actual gain {ev['interval_80_coverage_pct']}% of the time.", "",
-          "### Decision rule: apply only when the predicted median gain is at least 10%", "",
-          f"Flags {a['share_of_ipos_pct']}% of IPOs. Of those, {a['listed_above_issue_pct']}% listed above issue, "
-          f"average gain {a['avg_gain_pct']}%; the IPOs it skipped averaged {a['skipped_avg_gain_pct']}%.", "",
+    L += ["", f"80% prediction interval (10th–90th percentile) contained the actual gain {ev['interval_80_coverage_pct']}% of the time. "
+          "Ranges are stretched by a factor learned on each training window's last year (quantile trees alone run too narrow); "
+          f"the live model uses {meta.get('interval_factor', 1.0)}x.", "",
+          "### Decision rule: apply only when the median estimate is a gain of at least 10%", "",
+          "| Using | Flags | Of those, listed above issue | Their average gain | Skipped IPOs' average gain |", "|---|---|---|---|---|"]
+    for label, key in [("Model", "apply_if_median_ge_10pct"), ("Rule of thumb", "rule_apply_if_median_ge_10pct")]:
+        a = ev.get(key)
+        if a:
+            L.append(f"| {label} | {a['share_of_ipos_pct']}% of IPOs | {a['listed_above_issue_pct']}% | {a['avg_gain_pct']}% | {a['skipped_avg_gain_pct']}% |")
+    L += ["",
           "### Calibration: chance of listing above issue price", "", "| Predicted | IPOs | Predicted avg | Actual |", "|---|---|---|---|"]
     L += [f"| {c['bin']} | {c['n']} | {c['predicted_pct']}% | {c['actual_pct']}% |" for c in ev["calibration"]]
     L += ["", "## By year", "", "| Year | IPOs | Median gain | Model error | Rule error | Model rank corr. |", "|---|---|---|---|---|---|"]
@@ -323,10 +362,10 @@ def load_models() -> tuple:
     return boosters, meta
 
 
-def predict_live(boosters: dict, X: pd.DataFrame) -> pd.DataFrame:
+def predict_live(boosters: dict, X: pd.DataFrame, factor: float = 1.0) -> pd.DataFrame:
     P = np.column_stack([boosters[q].predict(X[FEATURES]) for q in QUANTILES])
     P.sort(axis=1)
-    return pd.DataFrame(P, columns=[f"q{int(q * 100)}" for q in QUANTILES], index=X.index)
+    return widen(pd.DataFrame(P, columns=[f"q{int(q * 100)}" for q in QUANTILES], index=X.index), factor)
 
 
 def main():

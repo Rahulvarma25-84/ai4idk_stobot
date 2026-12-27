@@ -27,7 +27,7 @@ function RangeBar({ e }) {
 }
 
 function Sub({ s }) {
-  const items = [["QIB", s.qib], ["NII", s.nii], ["Retail", s.retail], ["Employee", s.employee], ["Total", s.total]].filter(([, v]) => v != null);
+  const items = [["QIB", s.qib], ["NII", s.nii], ["Retail", s.retail], ["Employee", s.employee], ["Total", s.total]].filter(([, v]) => v != null && v > 0);
   if (!items.length) return null;
   return (
     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
@@ -71,6 +71,12 @@ function IpoCard({ a }) {
                 <strong>{(e.p_up * 100).toFixed(0)}%</strong> chance of listing above issue price
               </div>
               <RangeBar e={e} />
+              {a.base_rate?.n > 0 && (
+                <div style={{ ...sub, marginTop: 6 }}>
+                  Rule of thumb: past IPOs subscribed {a.base_rate.subscription} listed a median {signed(a.base_rate.median_gain_pct, 0)},{" "}
+                  {a.base_rate.listed_above_issue_pct}% above issue ({a.base_rate.n} IPOs)
+                </div>
+              )}
               {a.if_allotted && (
                 <div style={{ fontSize: 13, marginTop: 10 }}>
                   If allotted one lot: <strong className={cls(a.if_allotted.q50)}>{signedInr(a.if_allotted.q50)}</strong>{" "}
