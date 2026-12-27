@@ -16,30 +16,33 @@ Principles
 
 ---
 
-## Phase 1 — Swing engine you can verify  *(in progress)*
+## Phase 1 — Swing engine you can verify  *(second engine, now in forward test)*
 
 Done
-- `swing/data.py` 10-year adjusted price store for the 748-stock universe (incremental refresh).
-- `swing/features.py` one feature module for backtest *and* live scanning, including an
-  exact replica of the v2 entry score (verified to 2 decimals against `ScoringEngine`).
-- `swing/labels.py` realistic trade simulation: next-day-open entry, gap handling,
-  stop-first on ambiguous days, 15-day max hold, Indian delivery costs.
-- `swing/backtest.py` walk-forward evaluation (2020→today, yearly folds, purged), baseline
-  comparison, ranking/decile tables, probability calibration, per-year stability.
-- `swing/scanner.py` live picks with calibrated chance of target, expected R,
-  risk-based position size and plain-language reasons.
-- Report: `reports/swing_backtest.md`.
+- **Prices without survivorship bias** (`swing/bhav.py`): NSE's own daily files since 2020,
+  including companies later delisted, adjusted for splits, bonuses and demergers.
+- **Weekly momentum rule** (`swing/momentum.py`): up to 15 liquid shares in an uptrend near
+  their 1-year high, ranked by 6- and 12-month gain per unit of volatility; fewer when the
+  market weakens. Settings were chosen on 2017–2022; 2023 onwards is the test period.
+- **One trading engine** for the backtest and the live paper portfolio (`swing/live.py`):
+  next-open fills, whole shares, Groww's fees, no fills on locked-circuit days. A rebalance
+  counts only if it was published before that open.
+- **Pass marks in code**: four of them. Result (`reports/momentum_backtest.md`, 2023–2026,
+  after costs, delisted shares included): 22.6% a year vs 17.5% for all liquid shares and
+  8.6% for Nifty, worst fall 28%. It passed three and **failed one**: it beat 10 of 12 random
+  rankings, not 11. So its orders are shown as "tracking only", and a later re-test can't
+  clear that by luck.
 
-- `swing/ledger.py` + `swing/agent.py` forward-test ledger and scheduled agent: every
-  published pick is paper-traded with the backtest's rules; kill switch; monthly retrain.
+Retired
+- The first engine (LightGBM on daily features, `swing/backtest.py`, `scanner.py`): its
+  picks looked good one by one, but run as a real Rs 1 lakh account it lost 21% in 2025
+  and 8% in 2026.
+  Its report stays in `reports/swing_backtest.md`.
 
 Next
-- Portfolio-level simulation (capital limits, concurrent positions, drawdown).
-- Model work, one hypothesis at a time and recorded in the report:
-  separate stock selection (cross-sectional) from market timing (regime gate);
-  add earnings-date and corporate-event data; add fundamentals.
-- Replace `scanner_v2.py` in GitHub Actions / Telegram / dashboard once the
-  forward test agrees with the backtest.
+- Judge the rule on its live paper record after at least 6 months of rebalances. Do not
+  retune the rule on 2023+ data: only live results are fully unseen from here.
+- Replace `scanner_v2.py` in GitHub Actions, whose score showed no predictive power.
 
 ## Phase 2 — Portfolio, SIPs and goals  *(first version done)*
 
@@ -65,20 +68,35 @@ Still to do
   expense-ratio drag, regular → direct plan savings.
 - Tax view: holding periods, STCG/LTCG estimate, LTCG-exemption harvesting window.
 
-## Phase 3 — IPO analyser  *(first version done)*
+## Phase 3 — IPO analyser  *(second version done)*
 
-Done (`ipo/`, dashboard IPOs tab, `/ipo` in Telegram, 14:30 last-day alert)
-- NSE issue pages: terms, lot size, final consolidated subscription by category; NSE
-  listing-day prices (unadjusted). Cached once per listed issue.
-- Mainboard model (quantile LightGBM, small trees, last 4 years of IPOs) validated
-  year by year against the subscription rule of thumb; report in `reports/ipo_backtest.md`.
-  Result (2024–2026, 312 IPOs): roughly level with the rule of thumb (error ±15.2 vs
-  ±15.5 pts, rank correlation 0.70 vs 0.69), so both are shown side by side and
-  disagreements are flagged. Ranges are stretched by a factor learned on each training
-  window's last year: 79% of listings fell inside the 80% range.
-- Per IPO: listing-gain range, chance of listing above issue, similar past IPOs,
-  retail allotment odds, expected profit per application. SME: base rates only.
-- Every post-close estimate is stored and scored on listing day (live record).
+Done (`ipo/`, dashboard IPOs tab, `/ipo` in Telegram, two closing-day alerts)
+- NSE issue pages: terms, lot size, subscription by category; NSE listing-day prices
+  (unadjusted). Cached once per listed issue.
+- Mainboard model: average of small boosted trees and a linear model on log subscription,
+  trained on the last 4 years. Every month is predicted from earlier listings only.
+  Result (2024–2026, 312 IPOs): typical error ±13.6 pts vs ±14.9 for the subscription
+  rule of thumb, rank correlation 0.76 vs 0.70. Report: `reports/ipo_backtest.md`.
+- Calls by confidence. "Strong apply" (90%+): 135 calls, 94% listed above issue, average
+  +35%. "Skip" (under 50%): 43% listed above issue, average −1.6%.
+- Closing-day timing. Institutions bid in the last hours and lock at 4 pm; UPI mandates
+  stay open until 5 pm. So: 14:30 alert says what to apply for, 16:08 final call says
+  whether to approve or cancel the mandate. The tested accuracy is for final numbers.
+- An early weak reading is shown as "too early", never "skip": in the stress test about
+  half of the IPOs that looked weak early still listed higher.
+- Before bidding opens there is no call. Issue size, price band, issue type, market trend
+  and recent listings were tested on the same 312 IPOs: rank correlation about 0, slightly
+  worse than quoting the average.
+- Per IPO: gain range, similar past IPOs, the rule of thumb and any disagreement with it,
+  retail allotment odds, expected rupees per application. SME: base rates only.
+- Live record: every final call is stored and scored on listing day. Subscription is
+  saved every 30 minutes, because NSE keeps no intraday history.
+
+Next
+- After a few months of saved snapshots: measure early calls on real partial bids instead
+  of the simulated ones in the report.
+- The limit on income is allotment, not accuracy: about Rs 10,000 per PAN per year at one
+  retail lot per IPO.
 
 Original plan
 

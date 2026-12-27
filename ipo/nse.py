@@ -24,7 +24,7 @@ from urllib.parse import quote
 import pandas as pd
 import requests
 
-from swing.data import CACHE_DIR
+from swing.data import CACHE_DIR, save_text
 
 logger = logging.getLogger("ipo.nse")
 BASE = "https://www.nseindia.com"
@@ -177,6 +177,18 @@ def parse_subscription(detail: dict) -> dict:
     return out
 
 
+def parse_update_time(detail: dict) -> Optional[str]:
+    """When NSE last refreshed the consolidated bid table: 'Updated as on 10-Sep-2026 19:00:00' -> ISO text."""
+    m = re.search(r"\d{1,2}-\w{3}-\d{4} \d{1,2}:\d{2}(:\d{2})?", str(((detail or {}).get("activeCat") or {}).get("updateTime") or ""))
+    if not m:
+        return None
+    fmt = "%d-%b-%Y %H:%M:%S" if m.group(1) else "%d-%b-%Y %H:%M"
+    try:
+        return datetime.strptime(m.group(), fmt).isoformat(timespec="seconds")
+    except ValueError:
+        return None
+
+
 def issue_kind(text) -> str:
     t = str(text or "").lower()
     fresh, ofs = "fresh" in t, "offer for sale" in t or "ofs" in t
@@ -188,6 +200,5 @@ def cache_json(path: Path, fetch):
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     data = fetch()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data), encoding="utf-8")
+    save_text(path, json.dumps(data), optional=True)
     return data

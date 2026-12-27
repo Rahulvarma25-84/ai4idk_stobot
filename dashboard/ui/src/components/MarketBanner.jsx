@@ -29,7 +29,7 @@ export default function MarketBanner() {
       </span>
       {!bull && (
         <span style={{ marginLeft: "auto", fontSize: 12, color: "var(--red)" }}>
-          ⚠ Old scanner pauses BUY signals · AI Picks already factor market weakness into their odds
+          ⚠ Old scanner pauses BUY signals · the Swing portfolio uses its own market check
         </span>
       )}
     </div>

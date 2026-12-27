@@ -25,11 +25,13 @@ import pandas as pd
 
 from ipo import model as M
 from ipo.dataset import SEGMENTS, listing_bar, load as load_dataset, past_issues
-from ipo.nse import NSE, NSEError, issue_kind, parse_band, parse_date, parse_lot, parse_subscription, to_float
+from ipo.nse import NSE, NSEError, issue_kind, parse_band, parse_date, parse_lot, parse_subscription, parse_update_time, to_float
+from swing.data import save_text
 from swing.ledger import db_path
 
 logger = logging.getLogger("ipo.analyze")
-APPLY_MEDIAN = 0.10   # validated decision threshold (see reports/ipo_backtest.md)
+APPLY_P = 0.80        # validated decision threshold (see reports/ipo_backtest.md)
+BOOK_LOCKS = "16:00"  # institutions can't bid after 4 pm on closing day, nor ever lower or withdraw a bid
 
 
 # ── Prediction ledger ──────────────────────────────────────────────────────
@@ -43,6 +45,10 @@ def _db():
         issue_price REAL, lot INTEGER, subscription TEXT, q10 REAL, q25 REAL, q50 REAL, q75 REAL, q90 REAL,
         p_up REAL, made_at TEXT, listing_date TEXT, list_open REAL, actual_gain REAL, scored_at TEXT,
         PRIMARY KEY(symbol, stage))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS ipo_snapshots (
+        symbol TEXT NOT NULL, taken_at TEXT NOT NULL, nse_time TEXT, segment TEXT, close_date TEXT,
+        qib REAL, nii REAL, nii_big REAL, nii_small REAL, retail REAL, total REAL,
+        PRIMARY KEY(symbol, taken_at))""")
     try:
         with c:
             yield c
@@ -61,6 +67,35 @@ def record_prediction(a: dict, stage: str) -> None:
                   (a["symbol"], stage, a["segment"], a["company"], a["close_date"], a["issue_price"], a.get("lot"),
                    json.dumps(a.get("subscription") or {}), e.get("q10"), e.get("q25"), e.get("q50"), e.get("q75"),
                    e.get("q90"), e.get("p_up"), datetime.now().isoformat(timespec="seconds")))
+
+
+def snapshot(nse: Optional[NSE] = None) -> int:
+    """Store live subscription of every open issue. NSE keeps no history of partial bids, so
+    this builds the data needed to learn how last-day demand really arrives."""
+    nse, now, n = nse or NSE(), datetime.now(), 0
+    for r in nse.current_issues():
+        o, cl = parse_date(r.get("issueStartDate")), parse_date(r.get("issueEndDate"))
+        if not r.get("symbol") or (o and o > now.date()) or (cl and cl < now.date()):
+            continue
+        seg = _segment(r)
+        try:
+            detail = nse.ipo_detail(r["symbol"], "EQ" if seg == "MAIN" else "SME")
+        except NSEError as e:
+            logger.warning(f"snapshot {r['symbol']}: {e}")
+            continue
+        sub = parse_subscription(detail)
+        if not sub.get("total"):
+            continue
+        with _db() as c:
+            c.execute("INSERT OR REPLACE INTO ipo_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      (r["symbol"], now.isoformat(timespec="seconds"), parse_update_time(detail), seg, str(cl or ""),
+                       *[sub.get(k) for k in ("qib", "nii", "nii_big", "nii_small", "retail", "total")]))
+        n += 1
+    return n
+
+
+def _segment(row: dict) -> str:
+    return "SME" if "sme" in str(row.get("series") or row.get("segment") or "").lower() else "MAIN"
 
 
 def score_listed(nse: NSE, past: pd.DataFrame) -> List[dict]:
@@ -98,21 +133,37 @@ def track_record(stage: str = "final") -> dict:
     if done:
         err = [abs(r["q50"] - r["actual_gain"]) for r in done]
         inside = [r["q10"] <= r["actual_gain"] <= r["q90"] for r in done]
-        flagged = [r for r in done if r["q50"] >= APPLY_MEDIAN]
+        flagged = [r for r in done if (r["p_up"] or 0) >= APPLY_P]
         out.update(mae_pct=round(float(np.mean(err)) * 100, 1),
                    in_range_pct=round(float(np.mean(inside)) * 100, 1),
                    direction_right_pct=round(float(np.mean([(r["q50"] > 0) == (r["actual_gain"] > 0) for r in done])) * 100, 1),
                    flagged=len(flagged),
+                   flagged_hit_pct=round(float(np.mean([r["actual_gain"] > 0 for r in flagged])) * 100, 1) if flagged else None,
                    flagged_avg_gain_pct=round(float(np.mean([r["actual_gain"] for r in flagged])) * 100, 1) if flagged else None)
     return out
 
 
 # ── Analysis ───────────────────────────────────────────────────────────────
 
+def book_locked(status: str, close_date: str, data_time: Optional[str]) -> bool:
+    """True once institutional demand is final: bidding is over, or NSE's numbers are from 4 pm or later on closing day."""
+    if status != "open":
+        return status == "closed"
+    return bool(data_time) and data_time[:10] == close_date and data_time[11:16] >= BOOK_LOCKS
+
+
+def verdict(p_up: float, locked: bool) -> str:
+    """strong / apply / toss-up / skip on final numbers. Before the book locks only a high reading
+    means anything (about half of the IPOs that look weak early still list higher), so: apply or wait."""
+    if locked:
+        return M.tier(p_up)
+    return M.tier(p_up) if p_up >= APPLY_P else "wait"
+
+
 class Analyzer:
     def __init__(self, nse: Optional[NSE] = None):
         self.nse = nse or NSE()
-        self.boosters, self.meta = M.load_models()
+        self.models, self.meta = M.load_models()
         self.data = load_dataset()
         self.main = M.mainboard(self.data)
         self.idx = M.nifty()
@@ -121,6 +172,12 @@ class Analyzer:
         self._knn = X[cols]
         self._knn_mu, self._knn_sd = self._knn.mean(), self._knn.std().replace(0, 1)
         self._knn_cols = cols
+
+    def mood(self, days: int = 60) -> dict:
+        """How mainboard IPOs listed recently: the backdrop for issues with no bids yet."""
+        r = self.main[self.main["listing_date"] >= pd.Timestamp(date.today() - timedelta(days=days))]["gain_open"]
+        return {"days": days, "ipos": int(len(r)), "up_pct": round(float((r > 0).mean() * 100)) if len(r) else None,
+                "median_pct": round(float(r.median() * 100), 1) if len(r) else None}
 
     def comparables(self, feats: pd.Series, k: int = 5) -> List[dict]:
         z = (self._knn - self._knn_mu) / self._knn_sd
@@ -149,6 +206,7 @@ class Analyzer:
             a["notes"].append(f"NSE detail unavailable: {e}")
             detail = {}
         a["lot"] = parse_lot(detail)
+        a["data_time"] = parse_update_time(detail)
         sub = parse_subscription(detail)
         a["subscription"] = {k: round(v, 2) for k, v in sub.items() if not k.endswith("_offered") and k != "total_from_demand_graph"}
         price = a["issue_price"]
@@ -157,7 +215,10 @@ class Analyzer:
         offered = sub.get("total_offered")
         a["issue_size_cr"] = round(offered * price / 1e7, 1) if offered and price else None
         if a["status"] == "upcoming" or not sub.get("total"):
-            a["notes"].append("No bids yet: an estimate appears once bidding has data.")
+            # Size, price, market mood and how recent IPOs did were tested as a pre-bidding signal: no better than the average.
+            a["notes"].append("No bids yet, so no call: before bidding opens nothing we tested predicts the listing."
+                              + (f" Applying early gains nothing (allotment is a draw). The call comes on {pd.Timestamp(a['close_date']):%d %b}: "
+                                 "what to apply for at 2:30 pm, approve or cancel just after 4 pm." if seg == "MAIN" and a["close_date"] else ""))
             return a
 
         retail_x = sub.get("retail") if seg == "MAIN" else sub.get("total")
@@ -177,9 +238,8 @@ class Analyzer:
                              "total": sub.get("total"), "issue_size_cr": a["issue_size_cr"], "issue_price": price,
                              "issue_kind": a["issue_kind"], "close_date": pd.Timestamp(date.today())}])
         X = M.features(row, self.main, self.idx)
-        P = M.predict_live(self.boosters, X, self.meta.get("interval_factor", 1.0)).iloc[0]
+        P = M.predict(self.models, X, self.meta.get("interval_factor", 1.0)).iloc[0]
         est = {k: round(float(v), 4) for k, v in P.items()}
-        est["p_up"] = round(M.p_up(P), 3)
         a["estimate"] = est
         a["comparables"] = self.comparables(X.iloc[0])
         bt = next((b for b in self.meta["bucket_table"] if b["subscription"] == str(M.bucket([sub["total"]]).iloc[0])), None)
@@ -188,33 +248,35 @@ class Analyzer:
             a["if_allotted"] = {k: round(a["lot_value"] * est[k]) for k in ("q10", "q50", "q90")}
             if a.get("allotment_odds"):
                 a["expected_per_application"] = round(a["allotment_odds"] * a["lot_value"] * est["q50"])
-        a["verdict"] = ("apply" if est["q50"] >= APPLY_MEDIAN else "marginal" if est["q50"] > 0 else "avoid")
-        # Backtest: the model and the subscription rule of thumb are about equally accurate, so say when they part ways
-        if bt and bt.get("median_gain_pct") is not None and bt.get("n", 0) >= 8:
-            rule_apply = bt["median_gain_pct"] >= APPLY_MEDIAN * 100
-            if rule_apply != (a["verdict"] == "apply"):
-                a["notes"].append(f"The model and the rule of thumb disagree here (past IPOs subscribed {bt['subscription']} "
-                                  f"listed a median {bt['median_gain_pct']:+.0f}%): treat this one as a closer call.")
-        if a["status"] == "open":
-            a["notes"].append("Bidding is still open: final subscription (especially QIB) usually rises on the last day, "
-                              "so this estimate leans low.")
+        a["book_locked"] = book_locked(a["status"], a["close_date"], a["data_time"])
+        a["verdict"] = verdict(est["p_up"], a["book_locked"])
+        a["tier_record"] = next((t for t in self.meta["oos"].get("tiers", []) if t["tier"] == a["verdict"]), None)
+        if a["book_locked"] and bt and bt.get("n", 0) >= 8:
+            if (bt["listed_above_issue_pct"] >= APPLY_P * 100) != (a["verdict"] in ("strong", "apply")):
+                a["notes"].append(f"The rule of thumb disagrees ({bt['listed_above_issue_pct']:.0f}% of past IPOs subscribed "
+                                  f"{bt['subscription']} listed above issue): treat this one as a closer call.")
         return a
 
-    def current(self) -> List[dict]:
+    def current(self, closing_today: bool = False) -> List[dict]:
+        """All open, upcoming and just-closed issues; closing_today=True keeps only those closing today."""
         today = date.today()
         bidding_over = datetime.now().hour >= 17  # bids close at 5 pm on the last day
         issues = []
         for r in self.nse.current_issues() + self.nse.upcoming_issues():
-            seg = "SME" if "sme" in str(r.get("series") or r.get("segment") or "").lower() else "MAIN"
+            seg = _segment(r)
             o, c = parse_date(r.get("issueStartDate")), parse_date(r.get("issueEndDate"))
             status = ("upcoming" if o and o > today else
                       "open" if c and (c > today or (c == today and not bidding_over)) else "closed")
             issues.append({"symbol": r.get("symbol"), "company": r.get("companyName"), "segment": seg,
                            "open_date": o, "close_date": c, "band": r.get("issuePrice"),
                            "issue_type": r.get("issueType"), "status": status})
+        if closing_today:
+            issues = [i for i in issues if i["close_date"] == today]
         # Closed in the last 10 days and not listed yet (from the past-issues list)
         seen = {i["symbol"] for i in issues}
         past = past_issues(self.nse, max_age_hours=3)
+        if closing_today:
+            past = past.iloc[0:0]
         recent = past[past["listing_date"].isna() & past["close_date"].notna()
                       & (past["close_date"] >= today - timedelta(days=10)) & (past["close_date"] <= today)]
         for _, r in recent.iterrows():
@@ -232,7 +294,7 @@ class Analyzer:
                 logger.exception(f"analysis of {i['symbol']} failed")
                 out.append(dict(i, open_date=str(i.get("open_date") or ""), close_date=str(i.get("close_date") or ""),
                                 band=list(parse_band(i.get("band"))), issue_price=None, notes=[f"analysis failed: {e}"]))
-        order = {"open": 0, "closed": 1, "upcoming": 2}
+        order = {"open": 0, "upcoming": 1, "closed": 2}
         out.sort(key=lambda a: (order.get(a["status"], 3), a["segment"] != "MAIN", a.get("close_date") or ""))
         return out
 
@@ -278,19 +340,26 @@ def format_ipo(a: dict, html_mode: bool = True) -> str:
         L.append(f"Subscribed {s['total']:.1f}x" + (f" ({', '.join(parts)})" if parts else ""))
     est = a.get("estimate")
     if est:
-        verdict = {"apply": "✅ Worth applying", "marginal": "➖ Marginal", "avoid": "⚠️ Likely weak listing"}[a["verdict"]]
-        L.append(f"{verdict}: expected listing {_pct(est['q50'])} (likely {_pct(est['q10'])} to {_pct(est['q90'])}), "
-                 f"{est['p_up'] * 100:.0f}% chance above issue price")
-        if a.get("if_allotted"):
+        t = a.get("tier_record") or {}
+        past = f" ({t['hit_pct']:.0f}% of {t['calls']} past calls like this did)" if t.get("calls") and a["book_locked"] else ""
+        head = {"strong": "✅ Strong apply", "apply": "✅ Apply", "toss-up": "➖ Toss-up", "skip": "⛔ Skip",
+                "wait": "⏳ Too early to call"}[a["verdict"]]
+        if a["verdict"] == "wait":
+            L.append(f"{head}: institutions bid mostly on the last afternoon. On today's numbers {est['p_up'] * 100:.0f}% chance "
+                     f"above issue price; this usually rises.")
+        else:
+            L.append(f"{head}: {est['p_up'] * 100:.0f}% chance of listing above issue price{past} · "
+                     f"expected {_pct(est['q50'])} (likely {_pct(est['q10'])} to {_pct(est['q90'])})")
+        if a.get("if_allotted") and a["verdict"] != "wait":
             ia = a["if_allotted"]
             L.append(f"If allotted 1 lot: {_inr(ia['q50'])} (range {_inr(ia['q10'])} to {_inr(ia['q90'])}) · "
                      f"allotment odds {_odds(a.get('allotment_odds'))}"
                      + (f" · ≈{_inr(a['expected_per_application'])} per application" if a.get("expected_per_application") is not None else ""))
         br = a.get("base_rate") or {}
-        if br.get("n"):
+        if br.get("n") and a["verdict"] != "wait":
             L.append(f"Rule of thumb: past IPOs subscribed {br['subscription']} listed a median {br['median_gain_pct']:+.0f}%, "
                      f"{br['listed_above_issue_pct']:.0f}% above issue ({br['n']} IPOs)")
-        if a.get("comparables"):
+        if a.get("comparables") and a["verdict"] != "wait":
             L.append("Similar past IPOs: " + ", ".join(f"{c['symbol']} {c['year']} {c['total']:.0f}x → {c['gain_pct']:+.0f}%"
                                                       for c in a["comparables"][:4]))
     elif a.get("base_rate") and a["segment"] == "SME":
@@ -305,14 +374,17 @@ def format_ipo(a: dict, html_mode: bool = True) -> str:
     return "\n".join(L)
 
 
-def format_report(analyses: List[dict], meta: dict, html_mode: bool = True, scored: Optional[List[dict]] = None) -> str:
+def format_report(analyses: List[dict], meta: dict, html_mode: bool = True, scored: Optional[List[dict]] = None,
+                  mood: Optional[dict] = None) -> str:
     scored = [s for s in scored or [] if s.get("stage") == "final"]
     if not analyses and not scored:
         return ""
     b = (lambda s: f"<b>{s}</b>") if html_mode else str
     e = _e if html_mode else str
-    ev = meta.get("oos", {})
+    ev, mood = meta.get("oos", {}), mood or meta.get("mood")
     L = [b("🆕 IPO watch")]
+    if mood and mood.get("ipos"):
+        L.append(f"Last {mood['days']} days: {mood['ipos']} mainboard listings, {mood['up_pct']}% opened above issue, median {mood['median_pct']:+.1f}%")
     if scored:
         L += ["", b("Listed")]
         for s in scored:
@@ -321,12 +393,45 @@ def format_report(analyses: List[dict], meta: dict, html_mode: bool = True, scor
     for a in analyses:
         L += ["", format_ipo(a, html_mode)]
     if ev:
-        L += ["", f"<i>Model tested on {ev.get('ipos')} past mainboard IPOs: typical error ±{ev.get('model', {}).get('mae_pct')} pts "
-                  f"(rule of thumb ±{ev.get('subscription_rule', {}).get('mae_pct')}); "
-                  f"the actual gain fell in the 'likely' range {ev.get('interval_80_coverage_pct')}% of the time. "
-                  f"Not investment advice.</i>" if html_mode else
-              f"Model tested on {ev.get('ipos')} past mainboard IPOs: typical error ±{ev.get('model', {}).get('mae_pct')} pts "
-              f"(rule of thumb ±{ev.get('subscription_rule', {}).get('mae_pct')})."]
+        t = next((x for x in ev.get("tiers", []) if x["tier"] == "strong"), {})
+        line = (f"Tested on {ev.get('ipos')} past mainboard IPOs: 'strong apply' calls listed higher {t.get('hit_pct')}% of the time, "
+                f"average {t.get('avg_gain_pct')}%. Typical error ±{ev.get('model', {}).get('mae_pct')} pts. Not investment advice.")
+        L += ["", f"<i>{e(line)}</i>" if html_mode else line]
+    return "\n".join(L)
+
+
+def format_closing(analyses: List[dict], final: bool) -> str:
+    """Telegram message for IPOs closing today: what to do, then the numbers."""
+    main = [a for a in analyses if a.get("estimate")]
+    other = [a for a in analyses if not a.get("estimate")]
+    good = [a for a in main if a["verdict"] in ("strong", "apply")]
+    names = lambda xs: ", ".join(f"<b>{_e(a['symbol'])}</b>" for a in xs)
+    if final:
+        L = ["🔔 <b>Final IPO call</b> (institutional bids are locked)", ""]
+        rest = [a for a in main if a not in good]
+        stale = [a for a in main if not a["book_locked"]]
+        if good:
+            L.append(f"✅ <b>Approve the UPI mandate before 5 pm</b>: {names(good)}")
+        for v, txt in (("toss-up", "➖ Toss-up, approve only if you accept a coin-flip"), ("skip", "⛔ Cancel, or let the mandate expire"),
+                       ("wait", "⏳ No reliable call, better to skip")):
+            xs = [a for a in rest if a["verdict"] == v]
+            if xs:
+                L.append(f"{txt}: {names(xs)}")
+        if stale:
+            L.append(f"<i>NSE's numbers for {names(stale)} are from {_e((stale[0].get('data_time') or 'an unknown time')[11:16] or '?')}, "
+                     f"before the 4 pm lock.</i>")
+    else:
+        L = ["⏰ <b>IPOs closing today</b>", ""]
+        if good:
+            L.append(f"✅ <b>Apply now and approve the mandate</b>: {names(good)}")
+        rest = [a for a in main if a not in good]
+        if rest:
+            L.append(f"⏳ <b>Apply before 3:45 pm but don't approve the UPI mandate yet</b>: {names(rest)}")
+            L.append("The final call comes soon after 4 pm, when institutional bids lock. Approve or cancel then, before 5 pm.")
+    if other:
+        L.append(f"No model for: {names(other)} (see below)")
+    for a in good + [a for a in main if a not in good] + other:
+        L += ["", format_ipo(a)]
     return "\n".join(L)
 
 
@@ -335,6 +440,17 @@ LATEST = M.CACHE_DIR / "ipo" / "latest.json"
 
 def load_latest() -> Optional[dict]:
     return json.loads(LATEST.read_text(encoding="utf-8")) if LATEST.exists() else None
+
+
+def closing_today() -> List[dict]:
+    """Fresh analysis of the issues closing today (used by the 2:30 pm and 4 pm alerts)."""
+    return Analyzer().current(closing_today=True)
+
+
+def record_all(analyses: List[dict], stage: str) -> None:
+    for a in analyses:
+        if a.get("estimate"):
+            record_prediction(a, stage)
 
 
 def run(record: bool = False) -> tuple:
@@ -350,18 +466,15 @@ def run(record: bool = False) -> tuple:
             logger.exception("IPO history refresh failed; using the cached dataset")
     an = Analyzer(nse)
     analyses = an.current()
-    LATEST.parent.mkdir(parents=True, exist_ok=True)
-    LATEST.write_text(json.dumps({"generated_at": datetime.now().isoformat(timespec="seconds"),
-                                  "analyses": analyses}, default=str), encoding="utf-8")
+    save_text(LATEST, json.dumps({"generated_at": datetime.now().isoformat(timespec="seconds"),
+                                  "analyses": analyses, "mood": an.mood()}, default=str), optional=True)
     scored = []
     if record:
         for a in analyses:
             if a.get("estimate") and a["status"] == "closed":
                 record_prediction(a, "final")
-            elif a.get("estimate") and a["status"] == "open" and a["close_date"] == date.today().isoformat():
-                record_prediction(a, "last_day")
         scored = score_listed(nse, past_issues(nse, max_age_hours=3))
-    return analyses, an.meta, scored
+    return analyses, dict(an.meta, mood=an.mood()), scored
 
 
 def main():

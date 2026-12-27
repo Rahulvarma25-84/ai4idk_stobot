@@ -4,13 +4,13 @@ import MarketBanner from "./components/MarketBanner";
 import Watchlist from "./components/Watchlist";
 import ScanResults from "./components/ScanResults";
 import Performance from "./components/Performance";
-import AIPicks from "./components/AIPicks";
+import Swing from "./components/Swing";
 import Portfolio from "./components/Portfolio";
 import IPOs from "./components/IPOs";
 
 const TABS = [
   { id:"portfolio",   icon:"💼", label:"Portfolio" },
-  { id:"ai",          icon:"🧠", label:"AI Picks" },
+  { id:"swing",       icon:"📈", label:"Swing" },
   { id:"ipo",         icon:"🆕", label:"IPOs" },
   { id:"watchlist",   icon:"📋", label:"Watchlist" },
   { id:"scans",       icon:"🔍", label:"Scan Results" },
@@ -55,7 +55,7 @@ export default function App() {
         <main className="main">
           <MarketBanner />
           {tab === "portfolio"    && <Portfolio />}
-          {tab === "ai"           && <AIPicks />}
+          {tab === "swing"        && <Swing />}
           {tab === "ipo"          && <IPOs />}
           {tab === "watchlist"    && <Watchlist />}
           {tab === "scans"        && <ScanResults />}

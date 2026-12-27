@@ -79,6 +79,30 @@ def download_prices(tickers: Iterable[str], start: str = DEFAULT_START,
     return df.sort_values(["ticker", "date"]).reset_index(drop=True)
 
 
+def save_file(path: Path, write, optional: bool = False) -> None:
+    """write(tmp) next to the old file, then swap: a full disk or a crash never leaves a broken file.
+    optional: a cache we can do without, so a failed save is logged and the run carries on."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write(tmp)
+        tmp.replace(path)
+    except OSError as e:
+        if not optional:
+            raise
+        logger.warning(f"could not save {path.name}: {e}")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def save_text(path: Path, text: str, optional: bool = False) -> None:
+    save_file(path, lambda t: t.write_text(text, encoding="utf-8"), optional)
+
+
+def _save_prices(df: pd.DataFrame) -> None:
+    save_file(PRICES_PATH, lambda t: df.to_parquet(t, index=False))
+
+
 def get_prices(refresh: bool = False, start: str = DEFAULT_START,
                max_age_hours: float = 12) -> pd.DataFrame:
     """Return long-format OHLCV for universe + Nifty, using the cache when fresh."""
@@ -107,9 +131,9 @@ def get_prices(refresh: bool = False, start: str = DEFAULT_START,
         df = (pd.concat([cached, fresh])
               .drop_duplicates(["ticker", "date"], keep="last")
               .sort_values(["ticker", "date"]).reset_index(drop=True))
-        df.to_parquet(PRICES_PATH, index=False)
+        _save_prices(df)
         return df
     df = download_prices(tickers, start=start)
-    df.to_parquet(PRICES_PATH, index=False)
+    _save_prices(df)
     logger.info(f"cached {df['ticker'].nunique()} tickers, {len(df):,} rows -> {PRICES_PATH}")
     return df

@@ -22,6 +22,7 @@ import pandas as pd
 
 from ipo.nse import (IPO_CACHE, NSE, NSEError, cache_json, issue_kind, parse_band, parse_date,
                      parse_lot, parse_subscription, to_float)
+from swing.data import save_file, save_text
 
 logger = logging.getLogger("ipo.dataset")
 DATASET = IPO_CACHE / "dataset.parquet"
@@ -42,8 +43,7 @@ def past_issues(nse: NSE, max_age_hours: float = 12) -> pd.DataFrame:
         rows = json.loads(path.read_text(encoding="utf-8"))
     else:
         rows = nse.past_issues()
-        IPO_CACHE.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(rows), encoding="utf-8")
+        save_text(path, json.dumps(rows), optional=True)
     df = pd.DataFrame(rows)
     df = df[df["securityType"].isin(list(SEGMENTS))].copy()
     df["listing_date"] = df["listingDate"].map(parse_date)
@@ -73,8 +73,7 @@ def symbol_changes(nse: NSE) -> dict:
             seen.add(new)
             new = pairs[new]
         out[old] = new
-    IPO_CACHE.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(out), encoding="utf-8")
+    save_text(path, json.dumps(out), optional=True)
     return out
 
 
@@ -95,12 +94,10 @@ def listing_bar(nse: NSE, symbol: str, series: list, listing: date, renames: dic
                "list_open": first["CH_OPENING_PRICE"], "list_high": first["CH_TRADE_HIGH_PRICE"],
                "list_low": first["CH_TRADE_LOW_PRICE"], "list_close": first["CH_CLOSING_PRICE"],
                "list_prev_close": first["CH_PREVIOUS_CLS_PRICE"], "list_volume": first["CH_TOT_TRADED_QTY"]}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(bar), encoding="utf-8")
+        save_text(path, json.dumps(bar), optional=True)
     elif listing < date.today() - timedelta(days=30):
         # NSE has no prices under this symbol a month after listing (renamed/merged): don't retry daily
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{}", encoding="utf-8")
+        save_text(path, "{}", optional=True)
     return bar
 
 
@@ -169,8 +166,7 @@ def _save(recs: list) -> pd.DataFrame:
     df["gain_close"] = df["list_close"] / df["issue_price"] - 1
     for c in ("open_date", "close_date", "listing_date"):
         df[c] = pd.to_datetime(df[c])
-    DATASET.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(DATASET, index=False)
+    save_file(DATASET, lambda t: df.to_parquet(t, index=False))
     return df
 
 

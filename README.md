@@ -1,25 +1,59 @@
-# BuzzFlow — Automated Swing Trading System for Indian Markets
+# BuzzFlow: a personal money manager for Indian markets
 
-> **v3 in progress.** BuzzFlow is being rebuilt into a personal money manager. See
-> [docs/ROADMAP.md](docs/ROADMAP.md).
->
-> | Part | Package | Evidence |
-> |---|---|---|
-> | Portfolio: mutual funds (CAS import, AMFI NAVs), SIPs, Groww stocks, XIRR, checks | `money/` | official AMFI NAVs |
-> | Swing picks with calibrated odds, paper-traded | `swing/` | [reports/swing_backtest.md](reports/swing_backtest.md) |
-> | IPO listing-gain estimates, allotment odds, expected profit per application | `ipo/` | [reports/ipo_backtest.md](reports/ipo_backtest.md) |
->
-> ```bash
-> python -m swing.backtest --rebuild   # ~12 min: swing model (walk-forward)
-> python -m ipo.dataset                # ~1 h first time: last 4 years of NSE IPOs (cached afterwards)
-> python -m ipo.model                  # IPO model (walk-forward)
-> python -m money summary              # portfolio from the command line
-> python dashboard/app.py              # http://localhost:5000
-> powershell -ExecutionPolicy Bypass -File deploy\windows\install.ps1   # run it all on schedule
-> python -m pytest tests -q
-> ```
->
-> The v2 entry score described below showed **no predictive power** in the swing backtest.
+Tracks your mutual funds, SIPs and shares, tells you which IPOs to apply for (and whether to
+approve the payment on closing day), and runs a paper-traded swing portfolio. It runs free on
+your own Windows PC and sends everything to Telegram. It never places orders.
+
+| Part | Package | Evidence |
+|---|---|---|
+| Portfolio: mutual funds (CAS import, AMFI NAVs), SIPs, Groww stocks, XIRR, checks | `money/` | official AMFI NAVs |
+| IPO calls: chance of listing above issue, gain range, allotment odds, expected rupees | `ipo/` | [reports/ipo_backtest.md](reports/ipo_backtest.md) |
+| Swing portfolio: weekly momentum rule. **Tracking only: it missed one of its four pass marks**, so don't trade it yet | `swing/` | [reports/momentum_backtest.md](reports/momentum_backtest.md) |
+
+Plan and status: [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Set up
+
+```bash
+pip install -r requirements.txt
+cp .env.example .env                 # then fill in TELEGRAM_TOKEN and TELEGRAM_CHAT_ID
+python -m ipo.dataset                # about 1 hour the first time: 4 years of NSE IPOs (cached afterwards)
+python -m ipo.model                  # train and test the IPO model
+python -m swing.bhav --since 2020    # about 1 hour: NSE daily price files, delisted shares included (needs 1 GB free)
+python -m swing.momentum backtest    # test the swing rule
+powershell -ExecutionPolicy Bypass -File deploy\windows\install.ps1   # schedule everything
+```
+
+The dashboard is then at http://localhost:5000. Run the tests with `python -m pytest tests -q`.
+
+## What it does each weekday (PC on, logged in)
+
+| Time (IST) | What happens |
+|---|---|
+| 10:30–17:00, every 30 min | Saves live IPO subscription numbers (no message) |
+| 14:30 | IPOs closing today: which to apply for now |
+| 16:08 | Final IPO call, once institutional bids lock at 4 pm: approve or cancel the UPI mandate before 5 pm |
+| 18:30, retried 21:30 | Portfolio summary, IPO report, and the swing portfolio (new orders once a week) |
+| Saturday 11:00, every 4 weeks | Refits the IPO model and re-measures the swing rule |
+
+Useful commands:
+
+```bash
+python -m ipo.analyze                # IPO report now
+python -m swing.momentum today       # what the swing rule would hold now
+python -m money summary              # your portfolio
+python -m swing.agent status
+```
+
+Personal data (holdings, SIPs, trades, tokens) stays in local files that git ignores.
+
+---
+
+# Older v2 scanner
+
+The rest of this file describes the original scanner, which still runs on GitHub Actions from
+the `main` branch. Its entry score showed **no predictive power** when tested
+([reports/swing_backtest.md](reports/swing_backtest.md)), so don't trade on its alerts.
 
 A fully automated, zero-cost swing trading system for NSE stocks.
 Scans Nifty 50 / Bank Nifty / IT stocks every morning, monitors open positions

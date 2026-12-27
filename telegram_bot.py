@@ -107,11 +107,11 @@ def handle_help(chat_id: str) -> None:
     send(chat_id, (
         "📋 <b>BuzzFlow Commands</b>\n\n"
         "<b>AI agent (v3)</b>\n"
-        "/picks   — latest picks for the next session\n"
-        "/trades  — open paper trades\n"
-        "/record  — paper-trading record vs backtest\n"
+        "/picks   — swing portfolio: orders and holdings\n"
+        "/trades  — open paper positions\n"
+        "/record  — paper record vs backtest\n"
         "/run     — run today's evening job now (if not done yet)\n"
-        "/pause   — stop publishing new picks\n"
+        "/pause   — stop weekly rebalancing\n"
         "/resume  — start publishing again\n\n"
         "<b>Money manager</b>\n"
         "/portfolio — value, gains, allocation, upcoming SIPs\n"
@@ -300,71 +300,51 @@ def _esc(s) -> str:
 
 
 def handle_picks(chat_id: str) -> None:
-    import json
-    from swing.scanner import LATEST_PATH
-    if not LATEST_PATH.exists():
-        send(chat_id, "No picks yet. The agent publishes them each weekday evening (or send /run).")
-        return
-    d = json.loads(LATEST_PATH.read_text(encoding="utf-8"))
-    if not d["picks"]:
-        send(chat_id, f"No pick had positive expected value for the session after {_esc(d['asof'])}.")
-        return
-    lines = [f"🧠 <b>Picks</b> (prices as of {_esc(d['asof'])})"]
-    for i, p in enumerate(d["picks"], 1):
-        lines.append(f"{i}. <b>{_esc(p['symbol'].replace('.NS', ''))}</b> ({_esc(p['sector'])}) "
-                     f"buy near ₹{p['close']:,.2f} · stop ₹{p['stop_loss']:,.2f} ({p['stop_pct']}%) · "
-                     f"target ₹{p['target']:,.2f} (+{p['target_pct']}%) · {p['p_target']}% chance · {p['qty']} sh")
-    send(chat_id, "\n".join(lines))
+    """Swing portfolio: this week's orders and current holdings."""
+    from swing import live
+    s = live.load_latest()
+    send(chat_id, live.format_brief(s) if s else "The swing portfolio starts at the next evening run (or send /run).")
 
 
 def handle_trades(chat_id: str) -> None:
-    from swing import ledger
-    rows = ledger.trades(["OPEN", "PENDING"])
-    if not rows:
-        send(chat_id, "📭 No open or pending paper trades.")
+    from swing import live
+    s = live.load_latest() or {}
+    if not s.get("holdings"):
+        send(chat_id, "📭 No open paper positions yet.")
         return
-    lines = ["📒 <b>Paper trades</b>"]
-    for t in rows:
-        sym = _esc(t["symbol"].replace(".NS", ""))
-        if t["status"] == "PENDING":
-            lines.append(f"⏳ {sym} enters at next open · stop ₹{t['stop_loss']:,.0f} · target ₹{t['target']:,.0f}")
-        else:
-            lines.append(f"▶️ {sym} {t['net_return'] * 100:+.1f}% · day {t['days_held']}/15 · "
-                         f"stop ₹{t['stop_loss']:,.0f} · target ₹{t['target']:,.0f}")
-    send(chat_id, "\n".join(lines))
+    send(chat_id, f"📒 <b>Paper positions</b> (prices as of {_esc(s['asof'])})\n" + "\n".join(
+        f"• <b>{_esc(h['symbol'])}</b> {h['ret_pct']:+.1f}% · {h['qty']} sh from ₹{h['entry']:,.2f}, now ₹{h['close']:,.2f} · {h['days']} days"
+        for h in s["holdings"]))
 
 
 def handle_record(chat_id: str) -> None:
-    import json
-    from swing import ledger
-    from swing.backtest import MODEL_DIR
-    rec = ledger.record()
-    meta = json.loads((MODEL_DIR / "swing_meta.json").read_text())
-    bt = next((v for k, v in meta["oos_summary"].items() if k.startswith("New model")), {})
-    lines = ["📈 <b>Paper record</b>"]
-    if rec.get("closed"):
-        lines += [f"Closed {rec['closed']} · open {rec['open']} · skipped {rec['skipped']}",
-                  f"Win {rec['win_rate']}% · target hit {rec['target_hit_rate']}%",
-                  f"Avg {rec['avg_net_return_pct']:+.2f}%/trade · {rec['total_R']:+.1f}R total · PF {rec['profit_factor']}"]
+    from swing import live
+    s, m = live.load_latest() or {}, live.tested()
+    lines = ["📈 <b>Swing paper record</b>"]
+    if s.get("started"):
+        t = s["trades"]
+        lines.append(f"Since {_esc(s['started'])}: {s['return_pct']:+.1f}% (Nifty {s['nifty_pct']:+.1f}%), value ₹{s['value']:,.0f}")
+        lines.append(f"{len(t)} trades closed, {sum(x['ret_pct'] > 0 for x in t)} won" if t else "No trades closed yet.")
     else:
-        lines.append(f"No closed trades yet (open {rec['open']}, pending {rec['pending']}).")
-    lines.append(f"Backtest: win {bt.get('win_rate')}% · avg {bt.get('avg_net_return_pct'):+.2f}%/trade · PF {bt.get('profit_factor')}")
-    paused = ledger.get_state("paused")
-    if paused:
-        lines.append(f"⏸ New picks paused: {_esc(paused)}")
+        lines.append("Not started yet.")
+    if m:
+        b = m["stats"]["test"]["strategy"]
+        lines.append(f"Backtest {m['test_from'][:4]} onwards: {b['cagr_pct']:+}% a year, worst fall {b['max_drawdown_pct']}%, {b['win_rate_pct']}% of trades won")
+    if s.get("paused"):
+        lines.append(f"⏸ Paused: {_esc(s['paused'])}")
     send(chat_id, "\n".join(lines))
 
 
 def handle_pause(chat_id: str) -> None:
     from swing import ledger
     ledger.set_state("paused", "paused from Telegram")
-    send(chat_id, "⏸ New picks paused. Open paper trades are still tracked. /resume to restart.")
+    send(chat_id, "⏸ Weekly rebalancing paused. Holdings are still tracked. /resume to restart.")
 
 
 def handle_resume(chat_id: str) -> None:
     from swing import ledger
     ledger.set_state("paused", None)
-    send(chat_id, "▶️ Picks resumed from the next evening run.")
+    send(chat_id, "▶️ Rebalancing resumes from the next evening run.")
 
 
 def handle_run(chat_id: str) -> None:
@@ -380,7 +360,9 @@ def handle_run(chat_id: str) -> None:
         if result == "weekend":
             send(chat_id, "It's the weekend; nothing new to process. /picks shows the latest picks.")
         elif result == "already-processed":
-            send(chat_id, "The latest session is already processed. /picks shows its picks.")
+            send(chat_id, "The latest session is already processed. /picks shows the portfolio.")
+        elif result == "waiting-for-nse":
+            send(chat_id, "NSE hasn't published today's prices yet. The 21:30 run will try again.")
     except Exception as e:
         logger.error(f"handle_run error: {e}")
         send(chat_id, f"❌ Run failed: {_esc(e)}")

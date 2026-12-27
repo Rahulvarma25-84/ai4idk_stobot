@@ -3,12 +3,14 @@
   Runs BuzzFlow as an autonomous agent on this PC using Windows Task Scheduler.
 
 .DESCRIPTION
-  Registers five tasks under Task Scheduler > BuzzFlow, for the current user:
+  Registers seven tasks under Task Scheduler > BuzzFlow, for the current user:
     Evening Run      Mon-Fri 18:30 and 21:30 (retry). Swing picks and paper trades,
                      portfolio (SIP installments, snapshot, checks) and IPO watch,
                      sent to Telegram. Runs as soon as possible if the PC was off.
-    IPO Midday       Mon-Fri 14:30. Alerts for IPOs whose bidding closes that day,
-                     before the 5 pm UPI mandate cut-off.
+    IPO Midday       Mon-Fri 14:30. IPOs closing that day: apply now, or apply but hold the UPI mandate.
+    IPO Final Call   Mon-Fri 16:08. After institutional bids lock at 4 pm: approve or cancel
+                     the UPI mandate before 5 pm.
+    IPO Snapshots    Mon-Fri 10:30 to 17:00, every 30 min. Quietly stores live subscription.
     Monthly Retrain  Saturdays 11:00; retrains only if the last retrain is 28+ days old,
                      and keeps the old model if the new one tests worse.
     Telegram Bot     At logon; answers /portfolio /ipo /picks /trades /record /run ...
@@ -65,6 +67,12 @@ $ServiceSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontSt
     -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
 
+$SnapshotSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+$SnapshotTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "10:30"
+$SnapshotTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At "10:30" `
+    -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Hours 6 -Minutes 35)).Repetition
+
 $tasks = @(
     @{ Name = "Evening Run"; Args = "-m swing.agent daily"; Settings = $JobSettings
        Triggers = @((New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "18:30"),
@@ -72,7 +80,13 @@ $tasks = @(
        Desc = "BuzzFlow: update prices, follow paper trades, publish next-session picks (idempotent)." },
     @{ Name = "IPO Midday"; Args = "-m swing.agent ipo-midday"; Settings = $JobSettings
        Triggers = @(New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "14:30")
-       Desc = "BuzzFlow: alert for IPOs closing today, before the 5 pm UPI mandate cut-off." },
+       Desc = "BuzzFlow: IPOs closing today - apply now, or apply but hold the UPI mandate." },
+    @{ Name = "IPO Final Call"; Args = "-m swing.agent ipo-final"; Settings = $JobSettings
+       Triggers = @(New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "16:08")
+       Desc = "BuzzFlow: final IPO call after institutional bids lock at 4 pm." },
+    @{ Name = "IPO Snapshots"; Args = "-m swing.agent ipo-snapshot"; Settings = $SnapshotSettings
+       Triggers = @($SnapshotTrigger)
+       Desc = "BuzzFlow: store live IPO subscription every 30 minutes while bidding is open." },
     @{ Name = "Monthly Retrain"; Args = "-m swing.agent retrain --if-due"; Settings = $RetrainSettings
        Triggers = @(New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At "11:00")
        Desc = "BuzzFlow: retrain the model every 28 days; keeps the old one if the new one tests worse." },

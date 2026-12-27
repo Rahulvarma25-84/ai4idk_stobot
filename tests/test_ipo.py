@@ -70,13 +70,75 @@ def test_issue_kind():
     assert issue_kind(None) == "unknown"
 
 
-def test_p_up_reads_the_predicted_distribution():
-    row = lambda *q: dict(zip(["q10", "q25", "q50", "q75", "q90"], q))
-    assert M.p_up(row(-0.1, -0.05, 0.0, 0.05, 0.1)) == pytest.approx(0.5)
-    assert M.p_up(row(-0.3, -0.2, -0.1, 0.0, 0.1)) == pytest.approx(0.25)
-    high = M.p_up(row(0.05, 0.2, 0.4, 0.6, 0.8))
-    low = M.p_up(row(-0.5, -0.4, -0.3, -0.2, -0.1))
-    assert 0.9 < high <= 0.98 and 0.02 <= low < 0.1
+def _toy(n=80, seed=1):
+    rng = np.random.default_rng(seed)
+    X = pd.DataFrame(rng.normal(size=(n, len(M.FEATURES))), columns=M.FEATURES)
+    X["l_qib"] = rng.uniform(0, 5, n)
+    return X, pd.Series(0.12 * X["l_qib"] - 0.25 + rng.normal(0, 0.03, n))
+
+
+def test_model_survives_save_and_load(tmp_path, monkeypatch):
+    import json
+    X, y = _toy()
+    models = M.fit(X, y)
+    monkeypatch.setattr(M, "MODEL_DIR", tmp_path)
+    monkeypatch.setattr(M, "META", tmp_path / "ipo_meta.json")
+    for q, b in models["trees"].items():
+        b.save_model(str(tmp_path / f"ipo_q{int(q * 100)}.txt"))
+    models["up"].save_model(str(tmp_path / "ipo_up.txt"))
+    M.META.write_text(json.dumps({"quantiles": M.QUANTILES, "linear": models["lin"]}))
+    loaded, _ = M.load_models()
+    a, b = M.predict(models, X.head(9), 1.3), M.predict(loaded, X.head(9), 1.3)
+    assert np.allclose(a, b)
+    assert (a[M.QCOLS].diff(axis=1).iloc[:, 1:] >= -1e-9).all().all() and a["p_up"].between(0, 1).all()
+
+
+def test_more_institutional_demand_raises_the_chance():
+    X, y = _toy()
+    row = X.head(1).copy()
+    lo, hi = row.assign(l_qib=0.5), row.assign(l_qib=4.5)
+    m = M.fit(X, y)
+    assert M.predict(m, hi)["p_up"].iloc[0] > M.predict(m, lo)["p_up"].iloc[0] + 0.3
+
+
+def test_early_calls_never_say_skip():
+    from ipo.analyze import verdict
+    assert [verdict(p, True) for p in (.95, .85, .6, .3)] == ["strong", "apply", "toss-up", "skip"]
+    assert [verdict(p, False) for p in (.95, .85, .6, .3)] == ["strong", "apply", "wait", "wait"]
+
+
+def test_book_locks_only_on_numbers_from_4pm_of_closing_day():
+    from ipo.analyze import book_locked
+    assert not book_locked("open", "2026-12-30", "2026-12-30T15:45:00")
+    assert not book_locked("open", "2026-12-30", "2026-12-29T19:00:00")
+    assert not book_locked("open", "2026-12-30", None)
+    assert book_locked("open", "2026-12-30", "2026-12-30T16:00:00")
+    assert book_locked("closed", "2026-12-30", None) and not book_locked("upcoming", "2026-12-30", None)
+
+
+def test_parse_update_time():
+    from ipo.nse import parse_update_time
+    assert parse_update_time({"activeCat": {"updateTime": "Updated as on 10-Sep-2026 19:00:00"}}) == "2026-09-10T19:00:00"
+    assert parse_update_time({"activeCat": {"updateTime": None}}) is None and parse_update_time({}) is None
+
+
+def _closing(sym, p, locked):
+    from ipo.analyze import verdict
+    return {"symbol": sym, "company": f"{sym} & Co", "segment": "MAIN", "status": "open", "close_date": "2026-12-30",
+            "open_date": "2026-12-28", "band": [100, 106], "notes": [], "subscription": {"total": 5.0}, "book_locked": locked,
+            "data_time": "2026-12-30T16:03:00" if locked else "2026-12-30T14:15:00", "verdict": verdict(p, locked),
+            "estimate": {"q10": -.1, "q25": 0, "q50": .1, "q75": .2, "q90": .3, "p_up": p}}
+
+
+def test_closing_day_messages_say_what_to_do():
+    from ipo.analyze import format_closing
+    early = format_closing([_closing("GOOD", .95, False), _closing("WEAK", .3, False)], final=False)
+    assert "Apply now and approve the mandate</b>: <b>GOOD</b>" in early
+    assert "don't approve the UPI mandate yet</b>: <b>WEAK</b>" in early and "Skip" not in early
+    final = format_closing([_closing("GOOD", .95, True), _closing("WEAK", .3, True)], final=True)
+    assert "Approve the UPI mandate before 5 pm</b>: <b>GOOD</b>" in final and "let the mandate expire: <b>WEAK</b>" in final
+    assert "before the 4 pm lock" not in final
+    assert "before the 4 pm lock" in format_closing([_closing("LAG", .3, False)], final=True)
 
 
 def test_buckets():
@@ -110,3 +172,51 @@ def test_format_ipo_escapes_html():
     text = format_ipo(a)
     assert "A &amp; B &lt;Ltd&gt;" in text and "<b>" in text
     assert "+30%" in text and "≥1 in 10" in text and "₹445" in text
+
+
+def test_final_call_goes_out_even_if_nothing_can_be_saved(monkeypatch):
+    import sqlite3
+    from ipo import analyze
+    from swing import agent
+    sent = []
+    a = {"symbol": "ABC", "estimate": {"p_up": 0.95}, "book_locked": True}
+    monkeypatch.setattr(agent.ledger, "get_state", lambda k: None)
+    monkeypatch.setattr(agent, "notify", lambda text, dry: sent.append(text))
+    monkeypatch.setattr(analyze, "closing_today", lambda: [a])
+    monkeypatch.setattr(analyze, "format_closing", lambda c, final: "call")
+
+    def full(*_):
+        raise sqlite3.OperationalError("database or disk is full")
+    monkeypatch.setattr(analyze, "record_prediction", full)
+    with pytest.raises(sqlite3.OperationalError):
+        agent.ipo_final(force=True)
+    assert sent == ["call"]
+
+
+def test_nifty_falls_back_to_the_saved_copy(tmp_path, monkeypatch):
+    import os
+    import yfinance
+    monkeypatch.setattr(M, "CACHE_DIR", tmp_path)
+    (tmp_path / "ipo").mkdir()
+    path = tmp_path / "ipo" / "nifty.parquet"
+    pd.DataFrame({"close": [1.0, 2.0]}, index=pd.to_datetime(["2026-12-22", "2026-12-23"])).to_parquet(path)
+    os.utime(path, (0, 0))                                     # old, so a refresh is attempted
+
+    def down(*a, **k):
+        raise ConnectionError("no internet")
+    monkeypatch.setattr(yfinance, "download", down)
+    assert M.nifty().iloc[-1] == 2.0
+
+
+def test_failed_save_keeps_the_old_file(tmp_path):
+    from swing.data import save_file, save_text
+    f = tmp_path / "x.json"
+    save_text(f, "old")
+
+    def full(tmp):
+        tmp.write_text("ha")
+        raise OSError(28, "No space left on device")
+    save_file(f, full, optional=True)
+    with pytest.raises(OSError):
+        save_file(f, full)
+    assert f.read_text() == "old" and [p.name for p in tmp_path.iterdir()] == ["x.json"]

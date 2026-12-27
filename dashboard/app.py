@@ -330,96 +330,27 @@ def run_manual_scan():
     })
 
 
-# ── AI Picks (swing engine v3) ─────────────────────────────────────────────
+# ── Swing portfolio (weekly momentum, paper-traded) ───────────────────────
 
 import json
 import threading
 
-_v3_lock = threading.Lock()
-_v3_state = {"running": False, "started_at": None, "finished_at": None, "error": None}
+
+@app.route("/api/swing")
+def swing_overview():
+    from swing import ledger, live, momentum
+    latest, tested = live.load_latest(), live.tested()
+    if latest:
+        latest["paused"] = ledger.get_state("paused")
+    return jsonify({"latest": latest, "tested": tested, "failed_checks": momentum.failed_checks(tested), "last_run_at": ledger.get_state("last_run_at")})
 
 
-def _v3_model_summary():
-    from swing.backtest import MODEL_DIR
-    meta_path = MODEL_DIR / "swing_meta.json"
-    if not meta_path.exists():
-        return None
-    meta = json.loads(meta_path.read_text())
-    summ = meta.get("oos_summary", {})
-    model = next((v for k, v in summ.items() if k.startswith("New model")), {})
-    base = next((v for k, v in summ.items() if k.startswith("Baseline (ATR")), {})
-    return {
-        "trained_at": meta.get("trained_at"), "oos_period": meta.get("oos_period"),
-        "model": model, "baseline": base, "by_year": meta.get("oos_by_year", []),
-        "calibration": meta.get("calibration", []), "horizon_days": meta.get("horizon_days"),
-    }
-
-
-@app.route("/api/v3/picks")
-def v3_picks():
-    from swing.scanner import LATEST_PATH
-    latest = json.loads(LATEST_PATH.read_text(encoding="utf-8")) if LATEST_PATH.exists() else None
-    return jsonify({"latest": latest, "model": _v3_model_summary(), "scan": dict(_v3_state)})
-
-
-def _v3_run(capital, risk_pct, top, refresh):
-    try:
-        from swing.scanner import scan, save_latest
-        asof, picks = scan(capital, risk_pct, top, refresh=refresh)
-        save_latest(asof, picks, capital, risk_pct)
-    except Exception as e:  # surfaced to the UI via /api/v3/scan/status
-        logger.exception("v3 scan failed")
-        _v3_state["error"] = str(e)
-    finally:
-        _v3_state["running"] = False
-        _v3_state["finished_at"] = datetime.now().isoformat(timespec="seconds")
-
-
-@app.route("/api/v3/scan", methods=["POST"])
-def v3_scan():
-    d = request.json or {}
-    try:
-        capital = float(d.get("capital", 100000))
-        risk_pct = float(d.get("risk_pct", 1.0))
-        top = int(d.get("top", 5))
-    except (TypeError, ValueError):
-        return jsonify({"error": "capital, risk_pct and top must be numbers"}), 400
-    if not (1000 <= capital <= 1e10 and 0.1 <= risk_pct <= 5 and 1 <= top <= 20):
-        return jsonify({"error": "capital ≥ ₹1,000, risk 0.1–5%, top 1–20"}), 400
-    with _v3_lock:
-        if _v3_state["running"]:
-            return jsonify({"error": "A scan is already running"}), 409
-        _v3_state.update(running=True, error=None, finished_at=None,
-                         started_at=datetime.now().isoformat(timespec="seconds"))
-    threading.Thread(target=_v3_run, daemon=True,
-                     args=(capital, risk_pct, top, bool(d.get("refresh", True)))).start()
-    return jsonify({"status": "started"}), 202
-
-
-@app.route("/api/v3/ledger")
-def v3_ledger():
-    from swing import ledger
-    return jsonify({
-        "record": ledger.record(),
-        "active": ledger.trades(["OPEN", "PENDING"]),
-        "history": ledger.trades(["CLOSED", "SKIPPED"], limit=30),
-        "paused": ledger.get_state("paused"),
-        "last_processed": ledger.get_state("last_processed_asof"),
-        "last_run_at": ledger.get_state("last_run_at"),
-    })
-
-
-@app.route("/api/v3/pause", methods=["POST"])
-def v3_pause():
+@app.route("/api/swing/pause", methods=["POST"])
+def swing_pause():
     from swing import ledger
     on = bool((request.json or {}).get("paused", True))
-    ledger.set_state("paused", "paused from dashboard" if on else None)
+    ledger.set_state("paused", "paused from the dashboard" if on else None)
     return jsonify({"paused": on})
-
-
-@app.route("/api/v3/scan/status")
-def v3_scan_status():
-    return jsonify(dict(_v3_state))
 
 
 # ── Portfolio (mutual funds, SIPs, stocks) ─────────────────────────────────
@@ -627,7 +558,10 @@ def ipo_overview():
     from ipo.model import META
     meta = json.loads(META.read_text(encoding="utf-8")) if META.exists() else None
     try:
-        record = analyze.track_record("final")
+        # Calls made at 4 pm, in time to act on, are the honest record; evening estimates fill in until there are some
+        record = analyze.track_record("final_call")
+        if not record["scored"]:
+            record = analyze.track_record("final")
     except Exception:
         record = None
     return jsonify({"latest": analyze.load_latest(), "model": meta, "record": record, "job": dict(_ipo_state)})
@@ -689,6 +623,22 @@ def universe():
 
 if __name__ == "__main__":
     port = int(os.getenv("DASHBOARD_PORT", 5000))
+    # Windows lets two servers share a port and splits requests between them at random, so never
+    # start a second one: a manual start exits, the hidden scheduled one waits for its turn.
+    import socket
+    import time
+
+    def port_taken():
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+
+    if port_taken():
+        if sys.stdout is not None:
+            print(f"BuzzFlow is already running: http://localhost:{port}")
+            sys.exit(0)
+        while port_taken():
+            time.sleep(10)
     # Local-only by default: the dashboard has no login. Set DASHBOARD_HOST=0.0.0.0
     # only on a trusted network.
     app.run(debug=False, host=os.getenv("DASHBOARD_HOST", "127.0.0.1"), port=port)
