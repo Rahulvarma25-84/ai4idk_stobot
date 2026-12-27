@@ -3,6 +3,11 @@ import { useFetch } from "../hooks/useApi";
 export default function MarketBanner() {
   const { data } = useFetch("/market");
   if (!data) return null;
+  if (!data.nifty_price) return (
+    <div className="regime">
+      <span style={{ color: "var(--text2)" }}>Market data unavailable right now (Nifty fetch failed). Refresh in a minute.</span>
+    </div>
+  );
   const bull = data.bullish;
   return (
     <div className={`regime ${bull ? "regime-bull" : "regime-bear"}`}>
@@ -24,7 +29,7 @@ export default function MarketBanner() {
       </span>
       {!bull && (
         <span style={{ marginLeft: "auto", fontSize: 12, color: "var(--red)" }}>
-          ⚠ BUY signals suppressed in bearish regime
+          ⚠ Old scanner pauses BUY signals · AI Picks already factor market weakness into their odds
         </span>
       )}
     </div>

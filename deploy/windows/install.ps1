@@ -1,0 +1,91 @@
+<#
+.SYNOPSIS
+  Runs BuzzFlow as an autonomous agent on this PC using Windows Task Scheduler.
+
+.DESCRIPTION
+  Registers four tasks under Task Scheduler > BuzzFlow, for the current user:
+    Evening Run      Mon-Fri 18:30 and 21:30 (retry). Updates prices, follows paper
+                     trades, publishes next-session picks to Telegram. Runs as soon
+                     as possible if the PC was off at the scheduled time.
+    Monthly Retrain  Saturdays 11:00; retrains only if the last retrain is 28+ days old,
+                     and keeps the old model if the new one tests worse.
+    Telegram Bot     At logon; answers /picks /trades /record /run /pause /resume.
+    Dashboard        At logon; http://localhost:5000 (this PC only).
+  All tasks run hidden (pythonw) and only while you are logged in.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File deploy\windows\install.ps1
+  powershell -ExecutionPolicy Bypass -File deploy\windows\install.ps1 -Uninstall
+#>
+param([switch]$Uninstall)
+
+$ErrorActionPreference = "Stop"
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$TaskPath = "\BuzzFlow\"
+
+if ($Uninstall) {
+    Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-ScheduledTask -TaskPath $TaskPath -TaskName $_.TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $_.TaskName -Confirm:$false
+    }
+    Write-Host "Removed all BuzzFlow scheduled tasks."
+    return
+}
+
+$Pyw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
+if (-not $Pyw) { throw "pythonw.exe not found on PATH. Install Python 3.11+ first." }
+if (-not (Test-Path (Join-Path $Root "models\swing_lgbm.txt"))) {
+    throw "No trained model in models\. Run once: python -m swing.backtest --rebuild"
+}
+if (-not (Test-Path (Join-Path $Root ".env"))) {
+    Write-Warning ".env not found: Telegram messages will be disabled until you create it."
+}
+if ((Get-TimeZone).Id -ne "India Standard Time") {
+    Write-Warning "PC time zone is not IST; schedule times below are in your local time."
+}
+
+$User = "$env:USERDOMAIN\$env:USERNAME"
+$Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
+
+function New-PyAction([string]$Arguments) {
+    New-ScheduledTaskAction -Execute $Pyw -Argument $Arguments -WorkingDirectory $Root
+}
+
+$Weekdays = "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"
+$JobSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+$RetrainSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+$ServiceSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+
+$tasks = @(
+    @{ Name = "Evening Run"; Args = "-m swing.agent daily"; Settings = $JobSettings
+       Triggers = @((New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "18:30"),
+                    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "21:30"))
+       Desc = "BuzzFlow: update prices, follow paper trades, publish next-session picks (idempotent)." },
+    @{ Name = "Monthly Retrain"; Args = "-m swing.agent retrain --if-due"; Settings = $RetrainSettings
+       Triggers = @(New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At "11:00")
+       Desc = "BuzzFlow: retrain the model every 28 days; keeps the old one if the new one tests worse." },
+    @{ Name = "Telegram Bot"; Args = "telegram_bot.py"; Settings = $ServiceSettings
+       Triggers = @(New-ScheduledTaskTrigger -AtLogOn -User $User)
+       Desc = "BuzzFlow: Telegram command bot." },
+    @{ Name = "Dashboard"; Args = "dashboard\app.py"; Settings = $ServiceSettings
+       Triggers = @(New-ScheduledTaskTrigger -AtLogOn -User $User)
+       Desc = "BuzzFlow: dashboard at http://localhost:5000 (this PC only)." }
+)
+
+foreach ($t in $tasks) {
+    Register-ScheduledTask -TaskPath $TaskPath -TaskName $t.Name -Action (New-PyAction $t.Args) `
+        -Trigger $t.Triggers -Settings $t.Settings -Principal $Principal -Description $t.Desc -Force | Out-Null
+    Write-Host ("Registered  BuzzFlow\{0}" -f $t.Name)
+}
+
+# Start the always-on parts now instead of waiting for the next logon.
+Start-ScheduledTask -TaskPath $TaskPath -TaskName "Telegram Bot"
+Start-ScheduledTask -TaskPath $TaskPath -TaskName "Dashboard"
+
+Write-Host ""
+Write-Host "BuzzFlow agent installed. Dashboard: http://localhost:5000  Logs: $Root\logs\agent.log"
+Write-Host "Next evening run:" (Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName "Evening Run").NextRunTime

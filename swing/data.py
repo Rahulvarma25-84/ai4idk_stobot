@@ -71,6 +71,9 @@ def download_prices(tickers: Iterable[str], start: str = DEFAULT_START,
                 logger.warning(f"batch {i} attempt {attempt + 1} failed: {e}")
                 time.sleep(5 * (attempt + 1))
         logger.info(f"downloaded {min(i + batch_size, len(tickers))}/{len(tickers)}")
+    out = [d for d in out if not d.empty]
+    if not out:  # e.g. only delisted tickers requested
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume", "ticker"])
     df = pd.concat(out, ignore_index=True)
     df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None).dt.normalize()
     return df.sort_values(["ticker", "date"]).reset_index(drop=True)
@@ -98,7 +101,9 @@ def get_prices(refresh: bool = False, start: str = DEFAULT_START,
         if stale:
             logger.info(f"full re-download for {len(stale)} tickers with corporate actions/new listings")
             full = download_prices(sorted(stale), start=start)
-            cached = pd.concat([cached[~cached["ticker"].isin(stale)], full])
+            cached = cached[~cached["ticker"].isin(stale)]
+            if not full.empty:
+                cached = pd.concat([cached, full])
         df = (pd.concat([cached, fresh])
               .drop_duplicates(["ticker", "date"], keep="last")
               .sort_values(["ticker", "date"]).reset_index(drop=True))

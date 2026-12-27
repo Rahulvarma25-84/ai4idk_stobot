@@ -34,6 +34,7 @@ TEST_START_YEAR = 2020
 MIN_TURNOVER = 2e7   # ₹2 crore median daily traded value
 MIN_PRICE = 20.0
 TOP_K = 5            # picks per day, fixed in advance (not tuned on test data)
+SECTOR_CAP = 2       # max picks per sector per day (diversification; tested: no loss of edge)
 TRAIN_EVERY_N_DAYS = 3
 LGB_PARAMS = dict(objective="multiclass", num_class=3, n_estimators=400, learning_rate=0.03,
                   num_leaves=63, min_child_samples=500, subsample=0.7, subsample_freq=1,
@@ -105,6 +106,12 @@ def dedupe(sel: pd.DataFrame, prefix: str, score_col: str, top_k: int | None = N
         open_until[t] = xd
         per_day[dt] = per_day.get(dt, 0) + 1
     return sel.loc[keep]
+
+
+def sector_cap(sel: pd.DataFrame, score_col: str, cap: int = SECTOR_CAP) -> pd.DataFrame:
+    """Keep at most `cap` rows per (date, sector), best score first."""
+    sel = sel.sort_values(["date", score_col], ascending=[True, False])
+    return sel[sel.groupby(["date", "category"]).cumcount() < cap]
 
 
 def summarize(tr: pd.DataFrame, prefix: str) -> dict:
@@ -312,14 +319,14 @@ def main():
     pred = walk_forward(data)
     pred[["date", "ticker", "tier", "raw_p_stop", "raw_p_target", "p_stop", "p_target", "ev_R",
           "atr_outcome", "atr_R", "atr_ret"]].to_parquet(CACHE_DIR / "oos_predictions.parquet", index=False)
-    ml_sel = pred[pred["ev_R"] > 0]
+    ml_sel = sector_cap(pred[pred["ev_R"] > 0], "ev_R")
     ml_top = dedupe(ml_sel, "atr", "ev_R", top_k=TOP_K)
     ml_dec = decile_table(pred, "ev_R", "atr")
     calib = calibration_table(pred)
     sens = []
     for k in (3, 5, 10):
         for thr in (0.0, 0.1, 0.2):
-            s = summarize(dedupe(pred[pred["ev_R"] > thr], "atr", "ev_R", top_k=k), "atr")
+            s = summarize(dedupe(sector_cap(pred[pred["ev_R"] > thr], "ev_R"), "atr", "ev_R", top_k=k), "atr")
             sens.append({"top_k/day": k, "min_ev_R": thr, "trades": s["trades"],
                          "target_hit_%": s.get("target_hit_rate"), "avg_net_%": s.get("avg_net_return_pct"),
                          "avg_R": s.get("avg_R"), "profit_factor": s.get("profit_factor")})
@@ -335,7 +342,7 @@ def main():
         "Current BuzzFlow engine (all signals)": summarize(leg_all, "leg"),
         f"Current engine, top {TOP_K}/day": summarize(leg_top, "leg"),
         "Baseline (ATR SL/TP, every liquid stock-day)": base_atr,
-        f"New model, top {TOP_K}/day, EV>0": summarize(ml_top, "atr"),
+        f"New model, top {TOP_K}/day, EV>0, max {SECTOR_CAP}/sector": summarize(ml_top, "atr"),
     }
     meta = {
         "trained_at": datetime.now().isoformat(timespec="seconds"),
@@ -346,6 +353,7 @@ def main():
         "calibrators": fit_calibrators(pred),
         "calibration": calib.assign(bucket=calib["bucket"].astype(str)).to_dict(orient="records"),
         "oos_summary": summaries,
+        "oos_by_year": json.loads(by_year(ml_top, "atr", base_atr_rows).to_json(orient="records")),
         "oos_period": span,
     }
     (MODEL_DIR / "swing_meta.json").write_text(json.dumps(meta, indent=2, default=str))

@@ -24,11 +24,13 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from swing.backtest import MIN_PRICE, MIN_TURNOVER, MODEL_DIR, apply_calibrators, expected_R
-from swing.data import get_prices, load_universe, NIFTY
+from swing.backtest import (MIN_PRICE, MIN_TURNOVER, MODEL_DIR, SECTOR_CAP, apply_calibrators,
+                            expected_R)
+from swing.data import CACHE_DIR, get_prices, load_universe
 from swing.features import MODEL_FEATURES, build_features
 
 logger = logging.getLogger("swing.scanner")
+LATEST_PATH = CACHE_DIR / "latest_picks.json"
 
 # Plain-language reading of each feature for "why this pick" explanations.
 FEATURE_TEXT = {
@@ -85,10 +87,12 @@ def load_model():
 
 
 def scan(capital: float = 100000, risk_pct: float = 1.0, top_k: Optional[int] = None,
-         refresh: bool = True) -> tuple[str, List[Pick]]:
+         refresh: bool = True, prices: Optional[pd.DataFrame] = None) -> tuple[str, List[Pick]]:
+    """Picks for the session after the latest bar. Pass `prices` to reuse an already-loaded frame."""
     booster, meta = load_model()
     top_k = top_k or meta["top_k"]
-    prices = get_prices(max_age_hours=0 if refresh else 1e9)
+    if prices is None:
+        prices = get_prices(max_age_hours=0 if refresh else 1e9)
     # Only the last ~400 sessions are needed for the longest lookbacks.
     recent_cut = prices["date"].drop_duplicates().nlargest(400).min()
     prices = prices[prices["date"] >= recent_cut]
@@ -105,20 +109,29 @@ def scan(capital: float = 100000, risk_pct: float = 1.0, top_k: Optional[int] = 
     class_R = {t: {int(k): v for k, v in d.items()} for t, d in meta["class_R"].items()}
     today["ev_R"] = expected_R(proba, today["tier"], class_R)
 
-    best = today[today["ev_R"] > 0].nlargest(top_k, "ev_R")
+    ranked = today[today["ev_R"] > 0].sort_values("ev_R", ascending=False)
     nf = len(MODEL_FEATURES)
-    contrib = booster.predict(best[MODEL_FEATURES], pred_contrib=True)[:, 2 * (nf + 1): 3 * (nf + 1) - 1] \
-        if len(best) else np.empty((0, nf))
     names = uni.set_index("ticker")["company"].to_dict()
 
-    picks = []
-    for (_, r), c in zip(best.iterrows(), contrib):
-        order = np.argsort(c)
-        pro = [FEATURE_TEXT.get(MODEL_FEATURES[i], MODEL_FEATURES[i]) for i in order[::-1][:3] if c[i] > 0]
-        con = [FEATURE_TEXT.get(MODEL_FEATURES[i], MODEL_FEATURES[i]) for i in order[:2] if c[i] < 0]
+    # Walk down the ranking: max SECTOR_CAP per sector, and skip stocks whose
+    # single share would exceed 25% of capital (you couldn't take the trade).
+    picks, per_sector = [], {}
+    for _, r in ranked.iterrows():
+        if len(picks) >= top_k:
+            break
+        if per_sector.get(r["category"], 0) >= SECTOR_CAP:
+            continue
         risk_per_share = r["close"] - r["atr_sl"]
         qty = int((capital * risk_pct / 100) // risk_per_share) if risk_per_share > 0 else 0
         qty = min(qty, int(capital * 0.25 // r["close"]))   # never >25% of capital in one stock
+        if qty < 1:
+            continue
+        per_sector[r["category"]] = per_sector.get(r["category"], 0) + 1
+        c = booster.predict(r[MODEL_FEATURES].to_frame().T.astype(float),
+                            pred_contrib=True)[0, 2 * (nf + 1): 3 * (nf + 1) - 1]
+        order = np.argsort(c)
+        pro = [FEATURE_TEXT.get(MODEL_FEATURES[i], MODEL_FEATURES[i]) for i in order[::-1][:3] if c[i] > 0]
+        con = [FEATURE_TEXT.get(MODEL_FEATURES[i], MODEL_FEATURES[i]) for i in order[:2] if c[i] < 0]
         picks.append(Pick(
             symbol=r["ticker"], company=names.get(r["ticker"], ""), tier=r["tier"],
             sector=r["category"], close=round(float(r["close"]), 2),
@@ -130,6 +143,16 @@ def scan(capital: float = 100000, risk_pct: float = 1.0, top_k: Optional[int] = 
             qty=qty, capital_needed=round(qty * float(r["close"]), 0),
             risk_amount=round(qty * float(risk_per_share), 0), reasons_for=pro, reasons_against=con))
     return f"{asof:%Y-%m-%d}", picks
+
+
+def save_latest(asof: str, picks: List[Pick], capital: float, risk_pct: float) -> dict:
+    """Persist the latest scan so the dashboard and Telegram bot can show it."""
+    from datetime import datetime
+    payload = {"asof": asof, "generated_at": datetime.now().isoformat(timespec="seconds"),
+               "capital": capital, "risk_pct": risk_pct, "picks": [asdict(p) for p in picks]}
+    LATEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LATEST_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
 
 
 def format_report(asof: str, picks: List[Pick], meta: dict, html: bool = False) -> str:
@@ -173,6 +196,7 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     asof, picks = scan(args.capital, args.risk_pct, args.top, refresh=not args.no_refresh)
+    save_latest(asof, picks, args.capital, args.risk_pct)
     _, meta = load_model()
     if args.json:
         print(json.dumps({"asof": asof, "picks": [asdict(p) for p in picks]}, indent=2))
