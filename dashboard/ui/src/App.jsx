@@ -5,9 +5,13 @@ import Watchlist from "./components/Watchlist";
 import ScanResults from "./components/ScanResults";
 import Performance from "./components/Performance";
 import AIPicks from "./components/AIPicks";
+import Portfolio from "./components/Portfolio";
+import IPOs from "./components/IPOs";
 
 const TABS = [
+  { id:"portfolio",   icon:"💼", label:"Portfolio" },
   { id:"ai",          icon:"🧠", label:"AI Picks" },
+  { id:"ipo",         icon:"🆕", label:"IPOs" },
   { id:"watchlist",   icon:"📋", label:"Watchlist" },
   { id:"scans",       icon:"🔍", label:"Scan Results" },
   { id:"performance", icon:"📊", label:"Performance" },
@@ -26,7 +30,7 @@ function Clock() {
 }
 
 export default function App() {
-  const [tab, setTab] = useState("ai");
+  const [tab, setTab] = useState("portfolio");
   return (
     <ToastProvider>
       <div className="app">
@@ -48,7 +52,9 @@ export default function App() {
 
         <main className="main">
           <MarketBanner />
+          {tab === "portfolio"    && <Portfolio />}
           {tab === "ai"           && <AIPicks />}
+          {tab === "ipo"          && <IPOs />}
           {tab === "watchlist"    && <Watchlist />}
           {tab === "scans"        && <ScanResults />}
           {tab === "performance"  && <Performance />}

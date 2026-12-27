@@ -422,6 +422,244 @@ def v3_scan_status():
     return jsonify(dict(_v3_state))
 
 
+# ── Portfolio (mutual funds, SIPs, stocks) ─────────────────────────────────
+
+app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # uploads: CAS PDFs / holdings files
+_pf_state = {"running": False, "job": None, "finished_at": None, "error": None, "result": None}
+_pf_lock = threading.Lock()
+
+
+def _pf_job(name, fn):
+    """Run slow portfolio work (SIP backfill, CAS parsing) off the request thread."""
+    with _pf_lock:
+        if _pf_state["running"]:
+            return False
+        _pf_state.update(running=True, job=name, error=None, result=None, finished_at=None)
+
+    def run():
+        try:
+            _pf_state["result"] = fn()
+        except Exception as e:
+            logger.exception(f"portfolio job {name} failed")
+            _pf_state["error"] = str(e)
+        finally:
+            _pf_state["running"] = False
+            _pf_state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def _pf_sync():
+    from money import portfolio as pf
+    made = pf.generate_sip_installments()
+    s = pf.summary()
+    pf.save_snapshot(s)
+    return {"installments": len(made)}
+
+
+@app.route("/api/money/summary")
+def money_summary():
+    from money import portfolio as pf
+    s = pf.summary()
+    s["history"] = pf.snapshots(400)
+    s["job"] = dict(_pf_state)
+    return jsonify(s)
+
+
+@app.route("/api/money/job")
+def money_job():
+    return jsonify(dict(_pf_state))
+
+
+@app.route("/api/money/sync", methods=["POST"])
+def money_sync():
+    if not _pf_job("sync", _pf_sync):
+        return jsonify({"error": "Another portfolio task is running"}), 409
+    return jsonify({"status": "started"}), 202
+
+
+@app.route("/api/money/schemes")
+def money_schemes():
+    from money.nav import search_schemes
+    q = (request.args.get("q") or "").strip()
+    return jsonify(search_schemes(q) if len(q) >= 3 else [])
+
+
+def _date_arg(v, field):
+    from datetime import date as _date
+    try:
+        return _date.fromisoformat(str(v))
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} must be a date (YYYY-MM-DD)")
+
+
+@app.route("/api/money/sips", methods=["POST"])
+def money_add_sip():
+    from money import portfolio as pf
+    from money.nav import latest_navs
+    d = request.json or {}
+    try:
+        code, amount, day = int(d.get("code")), float(d.get("amount")), int(d.get("day"))
+        start = _date_arg(d.get("start"), "start")
+        end = _date_arg(d["end"], "end") if d.get("end") else None
+        navs = latest_navs()
+        row = navs[navs["code"] == code]
+        if row.empty:
+            raise ValueError(f"unknown scheme code {code}")
+        if not (100 <= amount <= 1e8 and 1 <= day <= 31):
+            raise ValueError("amount ₹100–₹10 crore, day 1–31")
+        sid = pf.add_sip(code, row["name"].iloc[0], amount, day, start, end)
+    except (TypeError, ValueError) as e:
+        return jsonify({"error": str(e)}), 400
+    _pf_job("sync", _pf_sync)  # backfill past installments in the background
+    return jsonify({"id": sid}), 201
+
+
+@app.route("/api/money/sips/<int:sid>/stop", methods=["POST"])
+def money_stop_sip(sid):
+    from money import portfolio as pf
+    return jsonify({"ok": pf.stop_sip(sid)})
+
+
+@app.route("/api/money/sips/<int:sid>", methods=["DELETE"])
+def money_delete_sip(sid):
+    from money import portfolio as pf
+    return jsonify({"ok": pf.delete_sip(sid)})
+
+
+@app.route("/api/money/lumpsum", methods=["POST"])
+def money_lumpsum():
+    from money import portfolio as pf
+    from money.nav import latest_navs
+    d = request.json or {}
+    try:
+        code, amount = int(d.get("code")), float(d.get("amount"))
+        when = _date_arg(d.get("date"), "date")
+        navs = latest_navs()
+        row = navs[navs["code"] == code]
+        if row.empty or amount <= 0:
+            raise ValueError("unknown scheme or non-positive amount")
+        t = pf.add_lumpsum(code, row["name"].iloc[0], when, amount, sell=bool(d.get("sell")))
+    except (TypeError, ValueError) as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(t), 201
+
+
+@app.route("/api/money/stocks", methods=["POST"])
+def money_add_stock():
+    from money import importers, portfolio as pf
+    d = request.json or {}
+    try:
+        qty, avg = float(d.get("qty")), float(d.get("avg_price"))
+        if qty <= 0 or avg <= 0:
+            raise ValueError("quantity and average price must be positive")
+        hit = importers.resolve_symbol(None, d.get("symbol"), None, importers.equity_list())
+        if not hit:
+            raise ValueError(f"'{d.get('symbol')}' isn't an NSE symbol")
+        pf.upsert_stock(hit[0], qty, avg, isin=hit[1])
+    except (TypeError, ValueError) as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"symbol": hit[0]}), 201
+
+
+@app.route("/api/money/stocks/<int:hid>", methods=["DELETE"])
+def money_delete_stock(hid):
+    from money import portfolio as pf
+    return jsonify({"ok": pf.delete_stock(hid)})
+
+
+@app.route("/api/money/import/stocks", methods=["POST"])
+def money_import_stocks():
+    from money import importers
+    f = request.files.get("file")
+    if not f or not f.filename.lower().endswith((".csv", ".xlsx", ".xls")):
+        return jsonify({"error": "Upload the holdings file (.xlsx or .csv)"}), 400
+    try:
+        res = importers.import_holdings(f.read(), f.filename, source="groww")
+    except Exception as e:
+        logger.exception("holdings import failed")
+        return jsonify({"error": f"Couldn't read that file: {e}"}), 400
+    return jsonify(res)
+
+
+@app.route("/api/money/import/cas", methods=["POST"])
+def money_import_cas():
+    from money import importers
+    f, password = request.files.get("file"), request.form.get("password", "")
+    if not f or not f.filename.lower().endswith(".pdf"):
+        return jsonify({"error": "Upload the CAS PDF"}), 400
+    data = f.read()
+
+    def job():
+        res = importers.import_cas(data, password)
+        res.update(_pf_sync())
+        return res
+
+    if not _pf_job("cas", job):
+        return jsonify({"error": "Another portfolio task is running"}), 409
+    return jsonify({"status": "started"}), 202
+
+
+@app.route("/api/money/settings", methods=["POST"])
+def money_settings():
+    from money import portfolio as pf
+    v = (request.json or {}).get("target_equity_pct")
+    try:
+        v = None if v in (None, "") else float(v)
+        if v is not None and not 0 <= v <= 100:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "target must be 0–100"}), 400
+    pf.set_setting("target_equity_pct", v)
+    return jsonify({"target_equity_pct": v})
+
+
+# ── IPOs ───────────────────────────────────────────────────────────────────
+
+_ipo_state = {"running": False, "finished_at": None, "error": None}
+_ipo_lock = threading.Lock()
+
+
+@app.route("/api/ipo")
+def ipo_overview():
+    from ipo import analyze
+    from ipo.model import META
+    meta = json.loads(META.read_text(encoding="utf-8")) if META.exists() else None
+    try:
+        record = analyze.track_record("final")
+    except Exception:
+        record = None
+    return jsonify({"latest": analyze.load_latest(), "model": meta, "record": record, "job": dict(_ipo_state)})
+
+
+def _ipo_refresh():
+    try:
+        from ipo import analyze
+        analyze.run(record=False)
+    except Exception as e:
+        logger.exception("IPO refresh failed")
+        _ipo_state["error"] = str(e)
+    finally:
+        _ipo_state["running"] = False
+        _ipo_state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+
+
+@app.route("/api/ipo/refresh", methods=["POST"])
+def ipo_refresh():
+    with _ipo_lock:
+        if _ipo_state["running"]:
+            return jsonify({"error": "Already refreshing"}), 409
+        _ipo_state.update(running=True, error=None, finished_at=None)
+    threading.Thread(target=_ipo_refresh, daemon=True).start()
+    return jsonify({"status": "started"}), 202
+
+
+@app.route("/api/ipo/job")
+def ipo_job():
+    return jsonify(dict(_ipo_state))
+
+
 # ── Performance ────────────────────────────────────────────────────────────
 
 @app.route("/api/performance")

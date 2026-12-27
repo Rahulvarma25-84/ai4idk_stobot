@@ -3,13 +3,15 @@
   Runs BuzzFlow as an autonomous agent on this PC using Windows Task Scheduler.
 
 .DESCRIPTION
-  Registers four tasks under Task Scheduler > BuzzFlow, for the current user:
-    Evening Run      Mon-Fri 18:30 and 21:30 (retry). Updates prices, follows paper
-                     trades, publishes next-session picks to Telegram. Runs as soon
-                     as possible if the PC was off at the scheduled time.
+  Registers five tasks under Task Scheduler > BuzzFlow, for the current user:
+    Evening Run      Mon-Fri 18:30 and 21:30 (retry). Swing picks and paper trades,
+                     portfolio (SIP installments, snapshot, checks) and IPO watch,
+                     sent to Telegram. Runs as soon as possible if the PC was off.
+    IPO Midday       Mon-Fri 14:30. Alerts for IPOs whose bidding closes that day,
+                     before the 5 pm UPI mandate cut-off.
     Monthly Retrain  Saturdays 11:00; retrains only if the last retrain is 28+ days old,
                      and keeps the old model if the new one tests worse.
-    Telegram Bot     At logon; answers /picks /trades /record /run /pause /resume.
+    Telegram Bot     At logon; answers /portfolio /ipo /picks /trades /record /run ...
     Dashboard        At logon; http://localhost:5000 (this PC only).
   All tasks run hidden (pythonw) and only while you are logged in.
 
@@ -36,6 +38,9 @@ $Pyw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
 if (-not $Pyw) { throw "pythonw.exe not found on PATH. Install Python 3.11+ first." }
 if (-not (Test-Path (Join-Path $Root "models\swing_lgbm.txt"))) {
     throw "No trained model in models\. Run once: python -m swing.backtest --rebuild"
+}
+if (-not (Test-Path (Join-Path $Root "models\ipo_meta.json"))) {
+    Write-Warning "No IPO model yet: IPO alerts stay off until you run: python -m ipo.dataset; python -m ipo.model"
 }
 if (-not (Test-Path (Join-Path $Root ".env"))) {
     Write-Warning ".env not found: Telegram messages will be disabled until you create it."
@@ -65,6 +70,9 @@ $tasks = @(
        Triggers = @((New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "18:30"),
                     (New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "21:30"))
        Desc = "BuzzFlow: update prices, follow paper trades, publish next-session picks (idempotent)." },
+    @{ Name = "IPO Midday"; Args = "-m swing.agent ipo-midday"; Settings = $JobSettings
+       Triggers = @(New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Weekdays -At "14:30")
+       Desc = "BuzzFlow: alert for IPOs closing today, before the 5 pm UPI mandate cut-off." },
     @{ Name = "Monthly Retrain"; Args = "-m swing.agent retrain --if-due"; Settings = $RetrainSettings
        Triggers = @(New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At "11:00")
        Desc = "BuzzFlow: retrain the model every 28 days; keeps the old one if the new one tests worse." },

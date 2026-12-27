@@ -30,9 +30,10 @@ Done
   risk-based position size and plain-language reasons.
 - Report: `reports/swing_backtest.md`.
 
+- `swing/ledger.py` + `swing/agent.py` forward-test ledger and scheduled agent: every
+  published pick is paper-traded with the backtest's rules; kill switch; monthly retrain.
+
 Next
-- Forward-test ledger: every pick the scanner publishes is recorded with its outcome,
-  so the live track record (not just the backtest) is shown in every alert.
 - Portfolio-level simulation (capital limits, concurrent positions, drawdown).
 - Model work, one hypothesis at a time and recorded in the report:
   separate stock selection (cross-sectional) from market timing (regime gate);
@@ -40,7 +41,19 @@ Next
 - Replace `scanner_v2.py` in GitHub Actions / Telegram / dashboard once the
   forward test agrees with the backtest.
 
-## Phase 2 — Portfolio, SIPs and goals
+## Phase 2 — Portfolio, SIPs and goals  *(first version done)*
+
+Done (`money/`, dashboard Portfolio tab, `/portfolio` in Telegram)
+- Mutual funds: CAMS/KFintech CAS PDF import (full transaction history), official AMFI
+  NAVs, FIFO cost, XIRR per fund and overall (withheld under one year).
+- SIPs entered by hand: past installments filled in at each due date's AMFI NAV
+  (estimates until a CAS import replaces them); upcoming-SIP cash reminder.
+- Stocks: Groww holdings import (other broker CSVs work), manual entry, last-close value.
+- Checks: single-stock and sector concentration, deep losers, Regular-plan funds,
+  same-category duplicates, drift from an optional equity target.
+- Daily snapshot and evening Telegram summary.
+
+Still to do
 
 - Holdings across mutual funds, stocks, ETFs, FDs, PPF/EPF, gold, cash.
 - Mutual fund NAVs from AMFI's official daily file (free, all schemes, ISIN-keyed).
@@ -52,7 +65,18 @@ Next
   expense-ratio drag, regular → direct plan savings.
 - Tax view: holding periods, STCG/LTCG estimate, LTCG-exemption harvesting window.
 
-## Phase 3 — IPO analyser
+## Phase 3 — IPO analyser  *(first version done)*
+
+Done (`ipo/`, dashboard IPOs tab, `/ipo` in Telegram, 14:30 last-day alert)
+- NSE issue pages: terms, lot size, final consolidated subscription by category; NSE
+  listing-day prices (unadjusted). Cached once per listed issue.
+- Mainboard model (quantile LightGBM, monotone in subscription) validated year by year
+  against the subscription rule of thumb; report in `reports/ipo_backtest.md`.
+- Per IPO: listing-gain range, chance of listing above issue, similar past IPOs,
+  retail allotment odds, expected profit per application. SME: base rates only.
+- Every post-close estimate is stored and scored on listing day (live record).
+
+Original plan
 
 - Data: issue details (size, price band, fresh vs OFS, lot size, financials) and
   day-by-day subscription by category (QIB / NII / retail).

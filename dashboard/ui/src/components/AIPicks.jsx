@@ -1,15 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useFetch, api } from "../hooks/useApi";
 import { useToast } from "../hooks/useToast";
+import { inr, signed, cls, when, Notice } from "./ui";
 
 const TIER = { large: "badge-blue", mid: "badge-purple", small: "badge-yellow", micro: "badge-red" };
-
-const inr = (v, d = 0) =>
-  v == null ? "—" : "₹" + Number(v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
-const signed = (v, d = 2, unit = "%") =>
-  v == null ? "—" : `${v > 0 ? "+" : ""}${Number(v).toFixed(d)}${unit}`;
-const cls = v => (v == null ? "neu" : v > 0 ? "pos" : v < 0 ? "neg" : "neu");
-const when = iso => (iso ? new Date(iso).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "—");
 
 function ChanceBar({ pct }) {
   return (
@@ -41,16 +35,6 @@ function TrackRecord({ model }) {
         </div>
       ))}
     </div>
-  );
-}
-
-function Notice({ tone = "yellow", children }) {
-  const rgb = tone === "red" ? "255,77,106" : "255,184,0";   // --red / --yellow
-  return (
-    <div style={{
-      border: `1px solid rgba(${rgb},0.35)`, background: `rgba(${rgb},0.08)`, color: "var(--text)",
-      borderRadius: "var(--radius-sm)", padding: "10px 14px", marginBottom: 16, fontSize: 13,
-    }}>{children}</div>
   );
 }
 

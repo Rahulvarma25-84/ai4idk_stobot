@@ -1,18 +1,25 @@
 # BuzzFlow — Automated Swing Trading System for Indian Markets
 
-> **v3 in progress.** BuzzFlow is being rebuilt into a personal money manager
-> (portfolio + SIPs, validated swing picks, IPO analysis). See
-> [docs/ROADMAP.md](docs/ROADMAP.md). The new, backtested swing engine lives in
-> `swing/`:
+> **v3 in progress.** BuzzFlow is being rebuilt into a personal money manager. See
+> [docs/ROADMAP.md](docs/ROADMAP.md).
+>
+> | Part | Package | Evidence |
+> |---|---|---|
+> | Portfolio: mutual funds (CAS import, AMFI NAVs), SIPs, Groww stocks, XIRR, checks | `money/` | official AMFI NAVs |
+> | Swing picks with calibrated odds, paper-traded | `swing/` | [reports/swing_backtest.md](reports/swing_backtest.md) |
+> | IPO listing-gain estimates, allotment odds, expected profit per application | `ipo/` | [reports/ipo_backtest.md](reports/ipo_backtest.md) |
 >
 > ```bash
-> python -m swing.backtest --rebuild   # ~12 min: download, features, walk-forward, train
-> python -m swing.scanner              # today's picks with calibrated probabilities
+> python -m swing.backtest --rebuild   # ~12 min: swing model (walk-forward)
+> python -m ipo.dataset                # ~1 h first time: last 4 years of NSE IPOs (cached afterwards)
+> python -m ipo.model                  # IPO model (walk-forward)
+> python -m money summary              # portfolio from the command line
+> python dashboard/app.py              # http://localhost:5000
+> powershell -ExecutionPolicy Bypass -File deploy\windows\install.ps1   # run it all on schedule
 > python -m pytest tests -q
 > ```
 >
-> Results: [reports/swing_backtest.md](reports/swing_backtest.md). The v2 entry score
-> described below showed **no predictive power** in that backtest.
+> The v2 entry score described below showed **no predictive power** in the swing backtest.
 
 A fully automated, zero-cost swing trading system for NSE stocks.
 Scans Nifty 50 / Bank Nifty / IT stocks every morning, monitors open positions

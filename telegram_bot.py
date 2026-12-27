@@ -59,10 +59,21 @@ def _api(method: str, **kwargs) -> dict:
 
 
 def send(chat_id: str, text: str, parse_mode: str = "HTML") -> None:
-    """Send a message, splitting if over Telegram's 4096 char limit."""
-    limit = 4000
-    for i in range(0, len(text), limit):
-        chunk = text[i:i+limit]
+    """Send a message, split at line breaks to stay under Telegram's 4096-char
+    limit (splitting mid-line could cut an HTML tag and get the chunk rejected)."""
+    limit, chunk = 3800, ""
+    for line in text.split("\n"):
+        while len(line) > limit:  # a single overlong line: hard split as a last resort
+            if chunk:
+                _api("sendMessage", chat_id=chat_id, text=chunk, parse_mode=parse_mode)
+                chunk = ""
+            _api("sendMessage", chat_id=chat_id, text=line[:limit], parse_mode=parse_mode)
+            line = line[limit:]
+        if len(chunk) + len(line) + 1 > limit:
+            _api("sendMessage", chat_id=chat_id, text=chunk, parse_mode=parse_mode)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
         _api("sendMessage", chat_id=chat_id, text=chunk, parse_mode=parse_mode)
 
 
@@ -88,6 +99,9 @@ def handle_help(chat_id: str) -> None:
         "/run     — run today's evening job now (if not done yet)\n"
         "/pause   — stop publishing new picks\n"
         "/resume  — start publishing again\n\n"
+        "<b>Money manager</b>\n"
+        "/portfolio — value, gains, allocation, upcoming SIPs\n"
+        "/ipo       — open/upcoming IPOs with listing estimates\n\n"
         "<b>Old scanner (v2)</b>\n"
         "/monitor   — run position monitoring + get full watchlist status\n"
         "/watchlist — show active positions with live price &amp; PnL (fast)\n"
@@ -361,9 +375,49 @@ def handle_run(chat_id: str) -> None:
             _running.discard("run")
 
 
+def handle_portfolio(chat_id: str) -> None:
+    from money import portfolio as pf
+    send_typing(chat_id)
+    try:
+        s = pf.summary()
+        text = pf.format_brief(s, days_ahead=14)
+        if not text:
+            text = "No portfolio yet. Import your CAS statement and Groww holdings on the dashboard's Portfolio tab."
+        else:
+            top = s["mf"]["holdings"][:5] + s["stocks"]["holdings"][:5]
+            text += "\n\n<b>Holdings</b>\n" + "\n".join(
+                f"• {_esc((h.get('scheme') or h.get('symbol')).split(' - ')[0])} ₹{(h['value'] or 0):,.0f} "
+                f"({(h['gain_pct'] or 0):+.1f}%)" for h in top)
+        send(chat_id, text)
+    except Exception as e:
+        logger.error(f"handle_portfolio error: {e}")
+        send(chat_id, f"❌ Portfolio failed: {_esc(e)}")
+
+
+def handle_ipo(chat_id: str) -> None:
+    with _lock:
+        if "ipo" in _running:
+            send(chat_id, "⏳ Already checking IPOs.")
+            return
+        _running.add("ipo")
+    try:
+        send(chat_id, "⏳ Checking NSE for current IPOs…")
+        from ipo import analyze
+        analyses, meta, _ = analyze.run(record=False)
+        send(chat_id, analyze.format_report(analyses, meta) or "No open, upcoming or just-closed IPOs right now.")
+    except Exception as e:
+        logger.error(f"handle_ipo error: {e}")
+        send(chat_id, f"❌ IPO check failed: {_esc(e)}")
+    finally:
+        with _lock:
+            _running.discard("ipo")
+
+
 # ── Command dispatcher ─────────────────────────────────────────────────────
 
 HANDLERS = {
+    "/portfolio": handle_portfolio,
+    "/ipo":       handle_ipo,
     "/picks":     handle_picks,
     "/trades":    handle_trades,
     "/record":    handle_record,
